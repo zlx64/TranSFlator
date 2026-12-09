@@ -953,7 +953,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<String, RunError>> {
             let rec = Arc::clone(&self.rec);
             let delay = self.delay;
-            let hang = job.source_path.ends_with("A.mkv");
+            // String check: the test paths are Windows-style, which Linux treats
+            // as a single path component.
+            let hang = job.source_path.to_string_lossy().ends_with("A.mkv");
             Box::pin(async move {
                 rec.order.lock().await.push(job.id.clone());
                 if hang {

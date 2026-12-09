@@ -11,7 +11,27 @@ fn write_script(dir: &Path, name: &str, windows: &str, unix: &str) -> PathBuf {
         p
     } else {
         let p = dir.join(name);
-        std::fs::write(&p, unix).unwrap();
+        // Written by a short-lived `sh`, not by this process: tests run in
+        // parallel, and a child spawned by another test thread can inherit
+        // our write handle for a moment, which makes executing the script
+        // fail with "Text file busy" (ETXTBSY). The script is also made
+        // executable so it can be spawned directly.
+        use std::io::Write;
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(&p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(unix.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "writing {p:?} failed");
         p
     }
 }

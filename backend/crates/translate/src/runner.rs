@@ -47,13 +47,7 @@ pub async fn spawn_translation(
     // Put the child in its own process group so cancellation can kill the whole
     // tree, not just the direct python process (Unix).
     #[cfg(unix)]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    cmd.process_group(0);
 
     tracing::info!(script = %script.display(), "spawning llm-subtrans");
     let child = cmd.spawn().map_err(|e| {
