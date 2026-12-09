@@ -12,7 +12,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["TranSFlator"]
 repository = "https://github.com/zlx64/TranSFlator"
 
 [workspace.dependencies]
@@ -20,21 +19,20 @@ repository = "https://github.com/zlx64/TranSFlator"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
-bytes = "1"
 
 # Web
-axum = { version = "0.7", features = ["ws", "multipart"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "fs"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "fs"] }
 mime_guess = "2"
 
 # HTTP client (provider model discovery)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "query", "form"] }
 
 # Data / serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid", "derive"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "chrono", "uuid", "derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -48,19 +46,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"
 tracing-appender = "0.2"
 
 # Crypto / secrets
-aes-gcm = "0.10"
-sha2 = "0.10"
-base64 = "0.22"
-rand = "0.8"
+aes-gcm = "0.11"
+sha2 = "0.11"
+base64 = "0.23"
+rand = "0.10"
+argon2 = "0.6"
 
 # Text / encoding
 encoding_rs = "0.8"
-chardetng = "0.1"
+chardetng = "1"
 regex = "1"
 
 # FS / process
 fs2 = "0.4"
-walkdir = "2"
+walkdir = "3"
 once_cell = "1"
 
 # Internal crates

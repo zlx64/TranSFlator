@@ -42,11 +42,136 @@ pub mod keys {
     pub const JELLYFIN_SERVER_URL: &str = "jellyfin_server_url";
     /// Secret: Jellyfin API key used for post-job library refresh.
     pub const JELLYFIN_TOKEN: &str = "jellyfin_token";
+    /// How this app's paths look on the Plex server (`/media=/data/tv`).
+    pub const PLEX_PATH_MAP: &str = "plex_path_map";
+    /// How this app's paths look on the Jellyfin server.
+    pub const JELLYFIN_PATH_MAP: &str = "jellyfin_path_map";
+}
+
+/// One `from=to` rule of a media-server path map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathRule {
+    pub from: String,
+    pub to: String,
+}
+
+/// Parse a path map: one `from=to` rule per line (or separated by `;`),
+/// e.g. `/media=/data/tv`. Blank entries are skipped. Errors name the bad
+/// entry.
+pub fn parse_path_map(raw: &str) -> Result<Vec<PathRule>, String> {
+    if raw.len() > 4000 {
+        return Err("path mapping is too long".into());
+    }
+    let mut rules = Vec::new();
+    for entry in raw.split(['\n', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((from, to)) = entry.split_once('=') else {
+            return Err(format!(
+                "path mapping {entry:?} needs the form /app/path=/server/path"
+            ));
+        };
+        let (from, to) = (from.trim(), to.trim());
+        if from.is_empty() || to.is_empty() {
+            return Err(format!(
+                "path mapping {entry:?} needs a path on both sides of ="
+            ));
+        }
+        if from.chars().chain(to.chars()).any(|c| c.is_control()) {
+            return Err(format!(
+                "path mapping {entry:?} contains control characters"
+            ));
+        }
+        rules.push(PathRule {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
+    Ok(rules)
+}
+
+/// Translate a path of this app into the media server's view using the
+/// longest matching rule. Paths with no matching rule are returned as they
+/// are. When the server side looks like Windows (`D:\\…` or `\\\\host`), the
+/// rest of the path uses backslashes.
+pub fn map_path(rules: &[PathRule], path: &str) -> String {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_string();
+    let p = norm(path);
+    let best = rules
+        .iter()
+        .filter(|r| {
+            let f = norm(&r.from);
+            p == f || p.starts_with(&format!("{f}/")) || f.is_empty()
+        })
+        .max_by_key(|r| norm(&r.from).len());
+    let Some(rule) = best else {
+        return path.to_string();
+    };
+    let rest = &p[norm(&rule.from).len()..];
+    let to = rule.to.trim_end_matches(['/', '\\']);
+    let windows = to.starts_with("\\\\")
+        || (to.len() >= 2 && to.as_bytes()[1] == b':' && to.as_bytes()[0].is_ascii_alphabetic());
+    if windows {
+        format!("{to}{}", rest.replace('/', "\\"))
+    } else {
+        format!("{to}{rest}")
+    }
 }
 
 /// The settings key for a provider's API key, e.g. `api_key.openai`.
 pub fn api_key_key(provider: &str) -> String {
     format!("api_key.{provider}")
+}
+
+/// Validate an output filename pattern (§6.8). The pattern names a file that
+/// lands next to the source video, so it must be a plain file name: no path
+/// separators, no `..`, no drive or absolute prefix, and it must contain
+/// `{name}` so outputs for different videos cannot collide.
+pub fn validate_output_pattern(pattern: &str) -> Result<(), String> {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return Err("output pattern must not be empty".into());
+    }
+    if p.len() > 200 {
+        return Err("output pattern is too long (max 200 characters)".into());
+    }
+    if p.contains('/') || p.contains('\\') || p.contains(':') {
+        return Err(r"output pattern must be a file name (no '/', '\' or ':')".into());
+    }
+    if p.contains("..") {
+        return Err("output pattern must not contain '..'".into());
+    }
+    if p.chars().any(|c| c.is_control()) {
+        return Err("output pattern must not contain control characters".into());
+    }
+    if !p.contains("{name}") {
+        return Err("output pattern must contain {name}".into());
+    }
+    Ok(())
+}
+
+/// Validate a target language name (it is substituted into the output file
+/// name and passed to llm-subtrans). Letters, digits, spaces and `-_()+,`
+/// only, at most 64 characters.
+pub fn validate_language(lang: &str) -> Result<(), String> {
+    let l = lang.trim();
+    if l.is_empty() {
+        return Err("target language must not be empty".into());
+    }
+    if l.chars().count() > 64 {
+        return Err("target language is too long (max 64 characters)".into());
+    }
+    if !l
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '(' | ')' | '+' | ','))
+    {
+        return Err(
+            "target language may only contain letters, digits, spaces and - _ ( ) + ,".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Effective (stored-overrides-env) values for the settings that affect job
@@ -102,8 +227,20 @@ impl<'a> SettingsStore<'a> {
             .await?;
         let Some(row) = row else { return Ok(None) };
         let enc: String = row.try_get(0)?;
-        let dec = self.secrets.decrypt(&enc)?;
-        Ok(Some(dec))
+        match self.secrets.decrypt(&enc) {
+            Ok(dec) => Ok(Some(dec)),
+            Err(e) => {
+                // Written under a different APP_SECRET (or corrupted). Treat it
+                // as unset so a changed secret never locks the instance; the
+                // value must simply be entered again.
+                tracing::warn!(
+                    key,
+                    error = %e,
+                    "stored secret cannot be decrypted (APP_SECRET changed?); treating as unset"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Set a secret setting value (encrypted at rest).
@@ -193,8 +330,81 @@ impl<'a> SettingsStore<'a> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn path_map_parsing_and_mapping() {
+        let rules = parse_path_map("/media=/data/tv\n /media/movies = D:\\Movies ;\n").unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            map_path(&rules, "/media/Show/E01.mkv"),
+            "/data/tv/Show/E01.mkv"
+        );
+        // Longest prefix wins; Windows targets get backslashes.
+        assert_eq!(
+            map_path(&rules, "/media/movies/Film/Film.mkv"),
+            "D:\\Movies\\Film\\Film.mkv"
+        );
+        // Prefix must end at a path boundary.
+        assert_eq!(map_path(&rules, "/mediaX/a.mkv"), "/mediaX/a.mkv");
+        assert_eq!(map_path(&[], "/media/a.mkv"), "/media/a.mkv");
+        assert_eq!(map_path(&rules, "/media"), "/data/tv");
+        assert!(parse_path_map("/media").is_err());
+        assert!(parse_path_map("=/x").is_err());
+        assert!(parse_path_map("").unwrap().is_empty());
+    }
+
     use super::*;
     use crate::db;
+
+    #[test]
+    fn output_pattern_validation() {
+        assert!(validate_output_pattern("{name}.{lang}.srt").is_ok());
+        assert!(validate_output_pattern("{name}.{lang}.{ext}").is_ok());
+        for bad in [
+            "",
+            "../{name}.srt",
+            "/etc/{name}.srt",
+            "sub/{name}.srt",
+            r"sub\{name}.srt",
+            "C:{name}.srt",
+            "{lang}.srt",
+            "{name}..srt",
+        ] {
+            assert!(validate_output_pattern(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn language_validation() {
+        for ok in [
+            "English",
+            "pt-BR",
+            "Chinese (Simplified)",
+            "Español",
+            "日本語",
+        ] {
+            assert!(validate_language(ok).is_ok(), "rejected {ok:?}");
+        }
+        for bad in ["", "../../x", "a/b", r"a\b", "x.srt", "a\nb"] {
+            assert!(validate_language(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn undecryptable_secret_reads_as_unset() {
+        let pool = pool().await;
+        let old = Secrets::from_app_secret("old-secret");
+        SettingsStore::new(&pool, &old)
+            .set_secret(keys::AUTH_TOKEN, "tok")
+            .await
+            .unwrap();
+        let new = Secrets::from_app_secret("new-secret");
+        let got = SettingsStore::new(&pool, &new)
+            .get_secret(keys::AUTH_TOKEN)
+            .await
+            .unwrap();
+        assert_eq!(got, None);
+    }
 
     async fn pool() -> SqlitePool {
         let dir = tempfile::tempdir().unwrap();
@@ -224,6 +434,9 @@ mod tests {
             ffmpeg_timeout_secs: 300,
             web_root: std::path::PathBuf::from("frontend/dist"),
             log_level: "info".into(),
+            auth_enabled: true,
+            cookie_secure: false,
+            allowed_origins: Vec::new(),
         }
     }
 

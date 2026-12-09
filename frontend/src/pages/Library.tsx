@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useMemo, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueries } from "@tanstack/react-query";
 import {
   ChevronRight,
@@ -211,9 +211,11 @@ export default function Library() {
 
   // FR-14 batch selection (current view only).
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  useEffect(() => {
+  const [selectionFor, setSelectionFor] = useState(`${root}:${path}`);
+  if (selectionFor !== `${root}:${path}`) {
+    setSelectionFor(`${root}:${path}`);
     setSelected({});
-  }, [root, path]);
+  }
 
   const currentEntries = useMemo(() => {
     if (searching) return searchQuery.data?.results ?? [];

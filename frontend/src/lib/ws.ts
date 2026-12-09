@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from "react";
-import { getToken } from "./auth";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { JobEvent } from "./api";
 
 export type WsStatus = "connecting" | "open" | "closed";
@@ -11,9 +10,8 @@ interface UseJobEventsOptions {
 
 function buildUrl(jobId: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const token = getToken();
-  const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-  return `${proto}//${window.location.host}/api/jobs/${jobId}/events${qs}`;
+  // The session cookie authenticates the upgrade (same origin).
+  return `${proto}//${window.location.host}/api/jobs/${jobId}/events`;
 }
 
 // Live job event stream (FR-16). Reconnects with backoff on drop. Terminal
@@ -24,7 +22,9 @@ export function useJobEvents(
 ) {
   const [status, setStatus] = useState<WsStatus>("closed");
   const onEventRef = useRef(onEvent);
-  onEventRef.current = onEvent;
+  useLayoutEffect(() => {
+    onEventRef.current = onEvent;
+  });
 
   useEffect(() => {
     if (!jobId || !enabled) return;
@@ -54,7 +54,8 @@ export function useJobEvents(
             (event.type === "status" &&
               (event.status === "done" ||
                 event.status === "failed" ||
-                event.status === "canceled"))
+                event.status === "canceled" ||
+                event.status === "interrupted"))
           ) {
             terminal = true;
           }

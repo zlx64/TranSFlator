@@ -8,7 +8,7 @@ use sqlx::{FromRow, Row};
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Maximum bytes of log retained in `log_tail` (FR-16).
+/// Maximum characters of log retained in `log_tail` (FR-16).
 pub const LOG_TAIL_MAX: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
@@ -141,10 +141,38 @@ impl JobStore {
     }
 
     /// Set the job status, enforcing the state machine.
+    ///
+    /// The write is conditional on the status still being the one that was
+    /// checked (compare-and-set), so two racing transitions (say cancel vs.
+    /// the worker starting the job) cannot both win: the loser gets a
+    /// `Transition` error naming the status it lost to.
     pub async fn set_status(&self, id: &str, to: JobStatus) -> Result<()> {
         let from = self.get(id).await?.status;
+        self.set_status_from(id, from, to).await
+    }
+
+    /// Compare-and-set: move the job from `from` to `to` only if it is still
+    /// in `from`. Use this when the caller decided based on a status it read
+    /// earlier (e.g. "cancel a queued job"), so a job that started in the
+    /// meantime is not silently marked canceled while it keeps running.
+    pub async fn set_status_from(&self, id: &str, from: JobStatus, to: JobStatus) -> Result<()> {
         machine::transition(from, to)?;
-        self.update_status_raw(id, to).await
+        let now = Utc::now().to_rfc3339();
+        let res =
+            sqlx::query("UPDATE jobs SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
+                .bind(to.as_str())
+                .bind(&now)
+                .bind(id)
+                .bind(from.as_str())
+                .execute(&self.pool)
+                .await?;
+        if res.rows_affected() == 0 {
+            let current = self.get(id).await?.status;
+            return Err(StoreError::Transition(
+                crate::machine::TransitionError::Invalid { from: current, to },
+            ));
+        }
+        Ok(())
     }
 
     async fn update_status_raw(&self, id: &str, status: JobStatus) -> Result<()> {
@@ -182,26 +210,35 @@ impl JobStore {
         Ok(())
     }
 
-    /// Append a line to the log, retaining only the last `LOG_TAIL_MAX` bytes.
+    /// Append a line to the log, retaining only the last `LOG_TAIL_MAX`
+    /// characters.
     pub async fn append_log(&self, id: &str, line: &str) -> Result<()> {
-        let job = self.get(id).await?;
-        let mut tail = job.log_tail;
-        tail.push_str(line);
-        tail.push('\n');
-        if tail.len() > LOG_TAIL_MAX {
-            let excess = tail.len() - LOG_TAIL_MAX;
-            // Truncate on a char boundary: slicing at a raw byte offset panics
-            // when it lands inside a multi-byte UTF-8 char (e.g. Cyrillic).
-            let start = tail.floor_char_boundary(excess);
-            tail = tail[start..].to_string();
+        self.append_logs(id, &[line.to_string()]).await
+    }
+
+    /// Append several lines in one write. The concatenation and trim happen
+    /// inside one SQL statement, so concurrent appends never lose lines.
+    pub async fn append_logs(&self, id: &str, lines: &[String]) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let mut chunk = String::new();
+        for l in lines {
+            chunk.push_str(l);
+            chunk.push('\n');
         }
         let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE jobs SET log_tail = ?, updated_at = ? WHERE id = ?")
-            .bind(&tail)
-            .bind(&now)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        // substr(x, -N) keeps the last N characters (never splits a char).
+        sqlx::query(
+            "UPDATE jobs SET log_tail = substr(COALESCE(log_tail, '') || ?, ?), updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&chunk)
+        .bind(-(LOG_TAIL_MAX as i64))
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -231,18 +268,41 @@ impl JobStore {
 
     /// Prepare a retry (FR-18): set the retry mode, reset progress/error, and
     /// move the job back to `queued` (state machine enforced by caller).
+    ///
+    /// Conditional on the job being in a terminal state; returns
+    /// `Transition` if it is not (e.g. a concurrent retry already re-queued it).
     pub async fn prepare_retry(&self, id: &str, mode: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', retry_mode = ?, progress_pct = 0, \
-             error_message = NULL, log_tail = '', updated_at = ? WHERE id = ?",
+             error_message = NULL, log_tail = '', updated_at = ? \
+             WHERE id = ? AND status IN ('done', 'failed', 'canceled', 'interrupted')",
         )
         .bind(mode)
         .bind(&now)
         .bind(id)
         .execute(&self.pool)
         .await?;
+        if res.rows_affected() == 0 {
+            let current = self.get(id).await?.status;
+            return Err(StoreError::Transition(
+                crate::machine::TransitionError::Invalid {
+                    from: current,
+                    to: JobStatus::Queued,
+                },
+            ));
+        }
         Ok(())
+    }
+
+    /// Every job id plus its uploaded-subtitle path (for the orphan sweep).
+    pub async fn ids_and_uploads(&self) -> Result<Vec<(String, Option<String>)>> {
+        let rows = sqlx::query("SELECT id, external_subtitle_path FROM jobs")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
     }
 
     /// Delete one job row. Returns the number of rows removed.
@@ -263,7 +323,8 @@ impl JobStore {
         let sql = format!(
             "SELECT * FROM jobs WHERE status IN ({placeholders}) ORDER BY created_at DESC, id DESC"
         );
-        let mut q = sqlx::query_as(&sql);
+        // Only `?` placeholders are interpolated; values are bound.
+        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(sql));
         for s in statuses {
             q = q.bind(s.as_str());
         }
@@ -278,7 +339,8 @@ impl JobStore {
         }
         let placeholders = statuses.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         let sql = format!("DELETE FROM jobs WHERE status IN ({placeholders})");
-        let mut q = sqlx::query(&sql);
+        // Only `?` placeholders are interpolated; values are bound.
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for s in statuses {
             q = q.bind(s.as_str());
         }
@@ -489,10 +551,11 @@ mod tests {
                 .unwrap();
         }
         let tail = store.get(&job.id).await.unwrap().log_tail;
+        // Bounded in characters (SQLite substr), never split mid-character.
         assert!(
-            tail.len() <= LOG_TAIL_MAX + 8,
-            "tail should be bounded, got {}",
-            tail.len()
+            tail.chars().count() <= LOG_TAIL_MAX,
+            "tail should be bounded, got {} chars",
+            tail.chars().count()
         );
         assert!(tail.contains("#499"), "tail must contain the last line");
     }

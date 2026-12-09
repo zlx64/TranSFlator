@@ -10,11 +10,12 @@ pub mod machine;
 pub mod manager;
 pub mod media_server;
 pub mod model;
+pub mod output;
 pub mod plex_auth;
 pub mod runner;
 pub mod store;
 
-pub use events::{JobEvent, JobEventEnvelope};
+pub use events::{EventSink, JobEvent, JobEventEnvelope, HISTORY_LINES};
 pub use machine::{can_transition, transition, TransitionError};
 pub use manager::{DeleteFilter, JobManager, ManagerError, ManagerResult};
 pub use model::{Job, JobStatus, NewJob, RetryMode};

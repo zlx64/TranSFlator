@@ -6,7 +6,7 @@
 # sqlx's `sqlite` feature bundles libsqlite3 by default, so a C compiler is
 # required to compile SQLite into the binary. The result is self-contained
 # (no libsqlite3 needed at runtime).
-FROM rust:1.97-bookworm AS rust
+FROM rust:1.100-trixie AS rust
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -18,7 +18,7 @@ RUN cargo build --release --bin transflator
 # =====================================================================
 #  Stage 2 — Frontend (static build)
 # =====================================================================
-FROM node:22-bookworm AS frontend
+FROM node:26-trixie AS frontend
 WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -29,8 +29,8 @@ RUN npm run build
 #  Stage 3 — llm-subtrans checkout (pinned tag, D1)
 # =====================================================================
 # Cloned in its own stage so the final image doesn't need git installed.
-FROM python:3.12-slim-bookworm AS llm
-ARG LLM_SUBTRANS_VERSION=1.6.1
+FROM python:3.15-slim-trixie AS llm
+ARG LLM_SUBTRANS_VERSION=1.8.0
 ENV LLM_SUBTRANS_HOME=/opt/llm-subtrans
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
@@ -41,13 +41,18 @@ RUN git clone --depth 1 --branch v${LLM_SUBTRANS_VERSION} \
 # =====================================================================
 #  Stage 4 — Runtime
 # =====================================================================
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-trixie AS runtime
 
-# ffmpeg/ffprobe (extraction) and curl (healthcheck). git is not needed at
-# runtime — the llm-subtrans checkout is copied in from the `llm` stage.
+LABEL org.opencontainers.image.title="TranSFlator" \
+      org.opencontainers.image.description="Self-hosted subtitle translator for Plex/Jellyfin libraries" \
+      org.opencontainers.image.licenses="MIT"
+
+# ffmpeg/ffprobe (extraction). The health check uses the app binary itself,
+# so no curl is needed. git is not needed at runtime either: the
+# llm-subtrans checkout is copied in from the `llm` stage.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ffmpeg curl ca-certificates \
+        ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # llm-subtrans (pinned) + provider deps installed as extras: openai (covers
@@ -63,10 +68,13 @@ WORKDIR ${APP_HOME}
 COPY --from=rust /app/target/release/transflator ./transflator
 COPY --from=frontend /app/dist ./frontend/dist
 
-ENV WEB_ROOT=${APP_HOME}/frontend/dist \
+# On PATH so admin commands work: `docker exec -it transflator transflator reset-password admin`
+ENV PATH=${APP_HOME}:${PATH} \
+    WEB_ROOT=${APP_HOME}/frontend/dist \
     PYTHON_BIN=python3 \
     FFMPEG_BIN=ffmpeg \
     FFPROBE_BIN=ffprobe \
+    MEDIA_ROOTS=/media \
     DATA_DIR=/data \
     DB_PATH=/data/transflator.db
 
@@ -78,7 +86,9 @@ USER appuser
 VOLUME ["/data"]
 
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://localhost:8080/api/healthz || exit 1
+# `transflator healthcheck` asks /api/healthz on the configured PORT and
+# fails when the server or its database does not answer.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --start-interval=2s --retries=3 \
+    CMD ["transflator", "healthcheck"]
 
 CMD ["./transflator"]

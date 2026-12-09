@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -45,7 +45,7 @@ function formatSize(bytes?: number): string {
 }
 
 /** Mirror of the backend `Stream::display_label` (§6.7). */
-export function streamLabel(s: Stream): string {
+function streamLabel(s: Stream): string {
   const parts: string[] = [];
   if (s.language) parts.push(s.language);
   if (s.title && s.title.trim()) parts.push(s.title);
@@ -97,12 +97,11 @@ export default function Media() {
     queryFn: () => api.listModels(provider),
     staleTime: 5 * 60 * 1000,
   });
-  const prefilled = useRef(false);
-  useEffect(() => {
-    if (prefilled.current) return;
-    const s = settingsQuery.data;
-    if (!s) return;
-    prefilled.current = true;
+  // Pre-fill once from the saved defaults when settings first arrive.
+  const [prefilled, setPrefilled] = useState(false);
+  const s = settingsQuery.data;
+  if (!prefilled && s) {
+    setPrefilled(true);
     let nextProvider = provider;
     if (
       s.default_provider &&
@@ -115,7 +114,7 @@ export default function Media() {
       s.default_model || (nextProvider === "custom" ? s.custom_model : "");
     if (rememberedModel) setModel(rememberedModel);
     if (s.default_target_language) setTargetLang(s.default_target_language);
-  }, [settingsQuery.data]);
+  }
 
   // Persist the current selection so it pre-fills next time (best-effort).
   async function rememberSelection() {
@@ -190,10 +189,12 @@ export default function Media() {
     enabled: path.length > 0,
   });
 
-  useEffect(() => {
+  const [streamsFor, setStreamsFor] = useState(`${root}:${path}`);
+  if (streamsFor !== `${root}:${path}`) {
+    setStreamsFor(`${root}:${path}`);
     setOverride(null);
     setForceTick(0);
-  }, [root, path]);
+  }
 
   const info = data?.info;
   const selection = data?.selection;

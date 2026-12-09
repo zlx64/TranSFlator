@@ -15,13 +15,14 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
       args:
-        LLM_SUBTRANS_VERSION: ${LLM_SUBTRANS_VERSION:-1.6.1}
+        LLM_SUBTRANS_VERSION: ${LLM_SUBTRANS_VERSION:-1.8.0}
     image: transflator:local
     container_name: transflator
     ports:
       - "${PORT:-8080}:8080"
     environment:
-      # --- Media library (mounted read-only below) ---
+      # --- Media library (mounted read-write below: subtitles are written
+      # next to each video) ---
       MEDIA_ROOTS: /media
       # --- Storage (writable volume below) ---
       DATA_DIR: /data
@@ -30,7 +31,16 @@ services:
       # Strong random value, e.g. `openssl rand -hex 32`. If left empty the app
       # falls back to an insecure dev default and logs a warning.
       APP_SECRET: ${APP_SECRET:-}
-      # Optional shared access token. Empty = open access (dev).
+      # Login page with a local account. The first visit asks you to create
+      # the admin account. Set to false only on a trusted network.
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      # Mark the session cookie Secure. Turn on when served over HTTPS.
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Public address(es) for a reverse proxy that rewrites Host without
+      # sending X-Forwarded-Host. See README "Reverse proxy".
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      # Optional API token for scripts (Authorization: Bearer <token>).
+      # Can also be set in Settings.
       AUTH_TOKEN: ${AUTH_TOKEN:-}
       # --- Server ---
       HOST: 0.0.0.0
@@ -54,17 +64,22 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
     volumes:
-      # Your media library, read-only. Point MEDIA_ROOT_HOST at it.
-      - ${MEDIA_ROOT_HOST:-./media}:/media:ro
-      # Persistent data: SQLite DB + translated subtitle output.
+      # Your media library. Point MEDIA_ROOT_HOST at it. It must be writable,
+      # because translated subtitles are saved next to the video.
+      - ${MEDIA_ROOT_HOST:-./media}:/media
+      # Persistent data: SQLite DB (settings, jobs, accounts), logs, thumbnails
+      # and temporary subtitle working files.
       - transflator-data:/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/healthz"]
+      # Same check as the image HEALTHCHECK: asks /api/healthz (server and
+      # database). `docker compose ps` shows healthy or unhealthy.
+      test: ["CMD", "transflator", "healthcheck"]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
-      start_period: 15s
+      start_period: 30s
+      start_interval: 2s
 
 volumes:
   transflator-data:

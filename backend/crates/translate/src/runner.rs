@@ -33,10 +33,16 @@ pub async fn spawn_translation(
         .args(&spec.args)
         .current_dir(home)
         .env("PYTHONPATH", home)
+        // Pipes make Python buffer stdout in 8 KB blocks, so output would
+        // arrive in bursts or only at exit; unbuffered gives live lines.
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .envs(&spec.env)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        // If the owning job future is dropped, do not leave llm-subtrans running.
+        .kill_on_drop(true);
 
     // Put the child in its own process group so cancellation can kill the whole
     // tree, not just the direct python process (Unix).
@@ -72,7 +78,18 @@ pub fn kill_tree(child: &mut tokio::process::Child) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Kill the whole tree (python + anything it spawned).
+        if let Some(pid) = pid {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
     let _ = child.start_kill();
 }

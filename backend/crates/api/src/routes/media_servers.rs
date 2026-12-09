@@ -95,6 +95,7 @@ pub async fn delete_plex(
         keys::PLEX_TOKEN,
         keys::PLEX_CLIENT_IDENTIFIER,
         keys::PLEX_LAST_PING,
+        keys::PLEX_PATH_MAP,
     ] {
         settings.delete(key).await.map_err(ApiError::db)?;
     }
@@ -137,7 +138,11 @@ pub async fn delete_jellyfin(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let settings = SettingsStore::new(&state.pool, state.secrets.as_ref());
-    for key in [keys::JELLYFIN_SERVER_URL, keys::JELLYFIN_TOKEN] {
+    for key in [
+        keys::JELLYFIN_SERVER_URL,
+        keys::JELLYFIN_TOKEN,
+        keys::JELLYFIN_PATH_MAP,
+    ] {
         settings.delete(key).await.map_err(ApiError::db)?;
     }
     Ok(Json(serde_json::json!({ "ok": true })))

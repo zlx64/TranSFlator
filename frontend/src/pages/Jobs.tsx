@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
@@ -19,6 +19,7 @@ import {
   type JobStatus,
 } from "@/lib/api";
 import { useJobEvents } from "@/lib/ws";
+import { applyJobLogEvent, emptyJobLog, type JobLogState } from "@/lib/jobLog";
 import { cn } from "@/lib/utils";
 
 const STATUS_STYLES: Record<JobStatus, string> = {
@@ -129,31 +130,24 @@ export default function Jobs() {
   ).length;
 
   // Live log + progress for the expanded job, streamed over the per-job WS.
-  const [liveLog, setLiveLog] = useState<string[]>([]);
+  // The socket sends the job's recent log first (also after a reconnect),
+  // then numbered new lines; see applyJobLogEvent.
+  const [jobLog, setJobLog] = useState<JobLogState>(emptyJobLog);
   const [livePct, setLivePct] = useState<number | null>(null);
-  const seededFor = useRef<string | null>(null);
 
-  // Seed the expanded job's log once from the persisted tail (then the WS
-  // appends live lines). Waits until the job is present in the list.
-  useEffect(() => {
-    if (expandedId === null) {
-      setLiveLog([]);
-      setLivePct(null);
-      seededFor.current = null;
-      return;
-    }
-    if (seededFor.current === expandedId) return;
-    const job = jobsQuery.data?.find((j) => j.id === expandedId);
-    if (!job) return;
-    setLiveLog(job.log_tail ? job.log_tail.split("\n").filter(Boolean) : []);
-    setLivePct(job.progress_pct);
-    seededFor.current = expandedId;
-  }, [expandedId, jobsQuery.data]);
+  // Start over when another job is opened (state adjusted during render, as
+  // React recommends, instead of in an effect).
+  const [logFor, setLogFor] = useState(expandedId);
+  if (logFor !== expandedId) {
+    setLogFor(expandedId);
+    setJobLog(emptyJobLog);
+    setLivePct(null);
+  }
 
   const wsStatus = useJobEvents(expandedId, {
     onEvent: (ev: JobEvent) => {
-      if (ev.type === "log") {
-        setLiveLog((l) => [...l, ev.line].slice(-800));
+      if (ev.type === "log" || ev.type === "history") {
+        setJobLog((s) => applyJobLogEvent(s, ev));
       } else if (ev.type === "progress") {
         setLivePct(ev.pct);
       } else if (ev.type === "done" || ev.type === "failed") {
@@ -468,11 +462,7 @@ export default function Jobs() {
                         <Terminal size={13} />
                         Log
                       </div>
-                      <pre className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-xs leading-relaxed">
-                        {liveLog.length > 0
-                          ? liveLog.join("\n")
-                          : "(no log yet)"}
-                      </pre>
+                      <LogView lines={jobLog.lines} />
                     </div>
                   </div>
                 )}
@@ -491,5 +481,29 @@ export default function Jobs() {
         />
       )}
     </div>
+  );
+}
+
+/** The job log; follows new lines while scrolled to the bottom. */
+function LogView({ lines }: { lines: string[] }) {
+  const ref = useRef<HTMLPreElement>(null);
+  const atBottom = useRef(true);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && atBottom.current) el.scrollTop = el.scrollHeight;
+  }, [lines]);
+
+  return (
+    <pre
+      ref={ref}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+      }}
+      className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-xs leading-relaxed"
+    >
+      {lines.length > 0 ? lines.join("\n") : "(no log yet)"}
+    </pre>
   );
 }

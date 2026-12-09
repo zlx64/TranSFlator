@@ -78,9 +78,10 @@ pub async fn streams(
         Err(e) => return Err(ApiError::from_media(&MediaError::Io(e))),
     };
     if !meta.is_file() {
-        return Err(ApiError::from_media(&MediaError::NotADirectory(display(
-            &resolved,
-        ))));
+        return Err(ApiError::bad_request(format!(
+            "not a file: {}",
+            display(&resolved)
+        )));
     }
     let size = meta.len();
     let mtime = mtime_secs(&meta);
@@ -281,6 +282,18 @@ pub async fn thumbnail(
     let bytes = match cached {
         Some(b) if !b.is_empty() => b,
         _ => {
+            // Bound concurrent ffmpeg renders; re-check the cache after the
+            // wait in case another request rendered the same thumbnail.
+            let _permit = state
+                .thumb_sem
+                .acquire()
+                .await
+                .map_err(|_| ApiError::internal("thumbnail worker unavailable"))?;
+            if let Ok(b) = tokio::fs::read(&cache_path).await {
+                if !b.is_empty() {
+                    return Ok(jpeg_response(b));
+                }
+            }
             let _ = tokio::fs::remove_file(&cache_path).await;
             tracing::info!(
                 path = %resolved.display(),
@@ -373,7 +386,7 @@ fn jpeg_response(bytes: Vec<u8>) -> impl IntoResponse {
             (header::CONTENT_LENGTH, bytes.len().to_string()),
             (
                 header::CACHE_CONTROL,
-                "public, max-age=31536000, immutable".to_string(),
+                "private, max-age=31536000, immutable".to_string(),
             ),
         ],
         bytes,

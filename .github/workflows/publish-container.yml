@@ -1,4 +1,10 @@
-name: Publish Container
+name: CI and container
+
+# Every push and pull request runs the tests and a container smoke test.
+# The image is published to GHCR only from `main`, version tags or a manual
+# run, and only after every test job has passed. Published images carry
+# BuildKit SBOM + provenance attestations and GitHub artifact attestations
+# (build provenance and SBOM), verifiable with `gh attestation verify`.
 
 on:
   push:
@@ -6,6 +12,9 @@ on:
       - main
     tags:
       - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       version:
@@ -15,23 +24,151 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  # Cancel superseded PR runs; never cancel a publish in progress.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
+  LLM_SUBTRANS_VERSION: ${{ vars.LLM_SUBTRANS_VERSION || '1.8.0' }}
 
 jobs:
-  publish:
-    name: Build and publish container
+  backend:
+    name: Backend tests
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Install ffmpeg (media tests)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Format
+        working-directory: backend
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: backend
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        working-directory: backend
+        run: cargo test --workspace
+
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Type check
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Tests
+        working-directory: frontend
+        run: npm test
+
+  image:
+    name: Container smoke test
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image (amd64, local)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          load: true
+          push: false
+          tags: transflator:ci
+          build-args: |
+            LLM_SUBTRANS_VERSION=${{ env.LLM_SUBTRANS_VERSION }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start container and wait for healthy
+        run: |
+          mkdir -p "$RUNNER_TEMP/media"
+          docker run -d --name tf -p 8080:8080 \
+            -e APP_SECRET=ci-smoke-test-secret-0123456789abcdef \
+            -v "$RUNNER_TEMP/media:/media" \
+            transflator:ci
+          for _ in $(seq 1 60); do
+            state="$(docker inspect -f '{{.State.Health.Status}}' tf)"
+            echo "health: $state"
+            [ "$state" = healthy ] && break
+            [ "$state" = unhealthy ] && break
+            sleep 2
+          done
+          test "$state" = healthy
+
+      - name: Check the running app
+        run: |
+          set -euo pipefail
+          curl -fsS http://localhost:8080/api/healthz | tee /dev/stderr | grep -q '"database":"ok"'
+          curl -fsS http://localhost:8080/ | grep -qi '<div id="root"'
+          curl -fsS http://localhost:8080/api/auth/status | grep -q '"setup_required":true'
+          docker exec tf transflator healthcheck
+          docker exec tf transflator list-users
+          docker exec tf python3 -c "import PySubtrans"
+
+      - name: Container logs
+        if: always()
+        run: docker logs tf || true
+
+  publish:
+    name: Publish image
+    needs: [backend, frontend, image]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      # Signed GitHub artifact attestations (provenance + SBOM).
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -45,8 +182,6 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-        with:
-          version: latest
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -68,12 +203,14 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
           labels: |
+            org.opencontainers.image.title=TranSFlator
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.url=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
 
       - name: Build and push
+        id: push
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -83,8 +220,33 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           build-args: |
-            LLM_SUBTRANS_VERSION=${{ vars.LLM_SUBTRANS_VERSION || '1.6.1' }}
+            LLM_SUBTRANS_VERSION=${{ env.LLM_SUBTRANS_VERSION }}
           platforms: ${{ vars.DOCKER_PLATFORMS || 'linux/amd64' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          provenance: true
+          # BuildKit attestations stored with the image in GHCR.
+          provenance: mode=max
+          sbom: true
+
+      - name: Generate SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SBOM
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true

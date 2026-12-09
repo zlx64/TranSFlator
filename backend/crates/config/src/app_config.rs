@@ -74,6 +74,16 @@ pub struct AppConfig {
     pub web_root: PathBuf,
     /// Log level filter (tracing).
     pub log_level: String,
+    /// Account login (first-run setup + session cookie). `AUTH_ENABLED=false`
+    /// turns it off and leaves the UI/API open (trusted networks only).
+    pub auth_enabled: bool,
+    /// Mark the session cookie `Secure` (set when served over HTTPS).
+    pub cookie_secure: bool,
+    /// Extra browser origins allowed to call the API (`ALLOWED_ORIGINS`,
+    /// comma-separated, e.g. `https://subs.example.com`). Only needed behind a
+    /// reverse proxy that passes neither the original `Host` nor
+    /// `X-Forwarded-Host`.
+    pub allowed_origins: Vec<String>,
 }
 
 /// Read a string env var, falling back to `default` when the variable is unset
@@ -106,6 +116,19 @@ fn env_u64(key: &str, default: u64) -> u64 {
 /// `;` is the primary separator on every platform. `:` is also accepted on
 /// Unix (PATH-style) but **not** on Windows, where it is the drive-letter
 /// separator (e.g. `C:\media`).
+/// Parse a boolean env var (`true/1/yes/on` vs `false/0/no/off`); anything
+/// else (or unset) yields `default`.
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
 fn split_roots(raw: &str) -> Vec<PathBuf> {
     #[cfg(windows)]
     let seps: &[char] = &[';'];
@@ -160,6 +183,13 @@ impl AppConfig {
             ffmpeg_timeout_secs: env_u64("FFMPEG_TIMEOUT_SECS", 300),
             web_root: PathBuf::from(env_str("WEB_ROOT", "frontend/dist")),
             log_level: env_str("LOG_LEVEL", "info"),
+            auth_enabled: env_bool("AUTH_ENABLED", true),
+            cookie_secure: env_bool("COOKIE_SECURE", false),
+            allowed_origins: env_str("ALLOWED_ORIGINS", "")
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
     }
 

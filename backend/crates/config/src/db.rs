@@ -43,6 +43,21 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_status  ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
 
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash  TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
 CREATE TABLE IF NOT EXISTS settings (
     key       TEXT PRIMARY KEY,
     value     TEXT NOT NULL,
@@ -114,7 +129,8 @@ async fn migrate_columns(pool: &SqlitePool) -> anyhow::Result<()> {
                 .await?;
         if count == 0 {
             let sql = format!("ALTER TABLE jobs ADD COLUMN {col} TEXT");
-            sqlx::query(&sql).execute(pool).await?;
+            // `col` comes from the fixed list above, never from input.
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
         }
     }
     Ok(())

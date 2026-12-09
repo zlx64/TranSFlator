@@ -48,6 +48,8 @@ impl Ffmpeg {
         );
         let at = at_secs.to_string();
         let mut cmd = Command::new(&self.bin);
+        // A timed-out (dropped) run must not leave the process behind.
+        cmd.kill_on_drop(true);
         cmd.args([
             "-nostdin",
             "-hide_banner",
@@ -141,6 +143,8 @@ impl Ffmpeg {
 
         let map = format!("0:s:{ordinal}");
         let mut cmd = Command::new(&self.bin);
+        // A timed-out (dropped) run must not leave the process behind.
+        cmd.kill_on_drop(true);
         cmd.args([
             "-nostdin",
             "-hide_banner",

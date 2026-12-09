@@ -19,7 +19,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use futures_util::StreamExt;
 use serde::Deserialize;
-use transflator_config::settings::{keys, SettingsStore};
+use transflator_config::settings::{keys, validate_language, SettingsStore};
 use transflator_jobs::{DeleteFilter, Job, JobEvent, JobStatus, NewJob, RetryMode};
 use transflator_media::MediaError;
 
@@ -109,14 +109,19 @@ pub async fn create(
         .filter(|l| !l.trim().is_empty())
         .unwrap_or_else(|| state.config.default_target_language.clone());
 
+    let target_language = body
+        .target_language
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or(default_lang)
+        .trim()
+        .to_string();
+    validate_language(&target_language).map_err(ApiError::bad_request)?;
+
     let new = NewJob {
         source_path: resolved,
         subtitle_stream_index: body.stream_index,
         source_language: None,
-        target_language: body
-            .target_language
-            .filter(|l| !l.trim().is_empty())
-            .unwrap_or(default_lang),
+        target_language,
         provider: body.provider,
         model: body.model,
         external_subtitle_path: None,
@@ -284,6 +289,13 @@ pub async fn upload(
         .filter(|l| !l.trim().is_empty())
         .unwrap_or_else(|| state.config.default_target_language.clone());
 
+    let target_language = target_language
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or(default_lang)
+        .trim()
+        .to_string();
+    validate_language(&target_language).map_err(ApiError::bad_request)?;
+
     // Store the upload in the data dir (RW even when media roots are read-only).
     let uploads = state.config.data_dir.join("uploads");
     tokio::fs::create_dir_all(&uploads)
@@ -298,9 +310,7 @@ pub async fn upload(
         source_path: resolved,
         subtitle_stream_index: None,
         source_language: None,
-        target_language: target_language
-            .filter(|l| !l.trim().is_empty())
-            .unwrap_or(default_lang),
+        target_language,
         provider,
         model,
         external_subtitle_path: Some(stored.clone()),
@@ -511,19 +521,40 @@ fn terminal_event(job: &Job) -> Option<JobEvent> {
 /// (client gone).
 async fn send_event(socket: &mut WebSocket, event: &JobEvent) -> bool {
     let frame = serde_json::to_string(event).unwrap_or_default();
-    socket.send(Message::Text(frame)).await.is_ok()
+    socket.send(Message::Text(frame.into())).await.is_ok()
+}
+
+/// The job's log as a `History` frame: the in-memory lines when this process
+/// ran the job, else the persisted `log_tail` (e.g. after a restart).
+fn history_event(state: &AppState, job: &Job) -> (JobEvent, u64) {
+    let (lines, last_seq) = state.manager.log_history(&job.id).unwrap_or_else(|| {
+        let mut lines: Vec<String> = job
+            .log_tail
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        // A full tail was cut at a character boundary: its first line may be
+        // partial.
+        if job.log_tail.chars().count() >= transflator_jobs::LOG_TAIL_MAX && !lines.is_empty() {
+            lines.remove(0);
+        }
+        (lines, 0)
+    });
+    (JobEvent::History { lines, last_seq }, last_seq)
 }
 
 async fn handle_job_events(state: Arc<AppState>, id: String, mut socket: WebSocket) {
-    // Subscribe first, then take a fresh snapshot so we never miss the current
-    // state (broadcast only delivers events sent after subscription).
+    // Subscribe first, then snapshot: every line up to `last_seq` is in the
+    // history frame and every later line arrives on `rx`, so the client sees
+    // each line exactly once.
     let mut rx = state.manager.subscribe();
     let job = match state.manager.get(&id).await {
         Ok(j) => j,
         Err(_) => return,
     };
+    let (history, mut last_seq) = history_event(&state, &job);
 
-    // Snapshot: current status + progress (if any).
     let _ = send_event(
         &mut socket,
         &JobEvent::Status {
@@ -540,13 +571,16 @@ async fn handle_job_events(state: Arc<AppState>, id: String, mut socket: WebSock
         )
         .await;
     }
+    if !send_event(&mut socket, &history).await {
+        return;
+    }
 
     // If the job is already finished, send the terminal frame and close.
     if job.status.is_terminal() {
         if let Some(ev) = terminal_event(&job) {
             let _ = send_event(&mut socket, &ev).await;
         }
-        let _ = socket.close().await;
+        let _ = socket.send(Message::Close(None)).await;
         return;
     }
 
@@ -555,28 +589,46 @@ async fn handle_job_events(state: Arc<AppState>, id: String, mut socket: WebSock
             res = rx.recv() => {
                 match res {
                     Ok(env) if env.job_id == id => {
+                        match &env.event {
+                            // Already in the history frame.
+                            JobEvent::Log { seq, .. } if *seq <= last_seq => continue,
+                            JobEvent::Log { seq, .. } => last_seq = *seq,
+                            JobEvent::History { last_seq: s, .. } => last_seq = *s,
+                            _ => {}
+                        }
                         let terminal = env.event.is_terminal();
                         if !send_event(&mut socket, &env.event).await {
                             break;
                         }
                         if terminal {
-                            let _ = socket.close().await;
+                            let _ = socket.send(Message::Close(None)).await;
                             break;
                         }
                     }
                     Ok(_) => {} // event for another job
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Missed frames; resync by resending the current status.
-                        if let Ok(j) = state.manager.get(&id).await {
-                            let _ = send_event(
-                                &mut socket,
-                                &JobEvent::Status { status: j.status.as_str().into() },
-                            )
-                            .await;
-                            if j.status.is_terminal() {
-                                let _ = socket.close().await;
-                                break;
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // This client fell behind and missed events: resend the
+                        // whole state (status, progress, log) instead of
+                        // leaving a hole in the log.
+                        tracing::debug!(job = %id, skipped, "log stream lagged; resyncing");
+                        let Ok(j) = state.manager.get(&id).await else { break };
+                        let (history, seq) = history_event(&state, &j);
+                        last_seq = seq;
+                        let _ = send_event(
+                            &mut socket,
+                            &JobEvent::Status { status: j.status.as_str().into() },
+                        )
+                        .await;
+                        let _ = send_event(&mut socket, &JobEvent::Progress { pct: j.progress_pct }).await;
+                        if !send_event(&mut socket, &history).await {
+                            break;
+                        }
+                        if j.status.is_terminal() {
+                            if let Some(ev) = terminal_event(&j) {
+                                let _ = send_event(&mut socket, &ev).await;
                             }
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -585,7 +637,7 @@ async fn handle_job_events(state: Arc<AppState>, id: String, mut socket: WebSock
             msg = socket.recv() => {
                 // Detect client disconnect so we don't leak the task.
                 match msg {
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {} // ignore ping/pong/text from the client
                 }
             }

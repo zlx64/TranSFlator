@@ -75,15 +75,35 @@ async fn resolve_url(
     Ok(normalize_base(&raw))
 }
 
+/// True when `base` is not the saved server URL for `key`. A stored token is
+/// only ever sent to the saved server, so testing a different URL needs the
+/// token in the request (otherwise anyone able to call the test endpoint could
+/// point it at their own host and collect the stored token).
+async fn is_unsaved_url(
+    settings: &SettingsStore<'_>,
+    key: &str,
+    base: &str,
+) -> anyhow::Result<bool> {
+    let saved = settings
+        .get(key)
+        .await?
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| normalize_base(&s));
+    Ok(saved.as_deref() != Some(base))
+}
+
 async fn resolve_token(
     settings: &SettingsStore<'_>,
     key: &str,
     provided: Option<&str>,
     label: &str,
+    unsaved_url: bool,
 ) -> anyhow::Result<String> {
     let provided = provided.map(str::trim).filter(|s| !s.is_empty());
     let token = if let Some(value) = provided {
         value.to_string()
+    } else if unsaved_url {
+        anyhow::bail!("enter the {label} to test a server URL that is not saved yet");
     } else {
         settings
             .get_secret(key)
@@ -101,8 +121,44 @@ pub async fn test_plex(
     server_url: Option<&str>,
     token_override: Option<&str>,
 ) -> anyhow::Result<String> {
+    test_plex_with(
+        http,
+        settings,
+        server_url,
+        token_override,
+        crate::plex_auth::PLEX_TV_BASE,
+    )
+    .await
+}
+
+async fn test_plex_with(
+    http: &reqwest::Client,
+    settings: &SettingsStore<'_>,
+    server_url: Option<&str>,
+    token_override: Option<&str>,
+    plex_tv_base: &str,
+) -> anyhow::Result<String> {
     let base = resolve_url(settings, keys::PLEX_SERVER_URL, server_url).await?;
-    let token = resolve_token(settings, keys::PLEX_TOKEN, token_override, "Plex token").await?;
+    let mut unsaved = is_unsaved_url(settings, keys::PLEX_SERVER_URL, &base).await?;
+    let typed_token = token_override.is_some_and(|t| !t.trim().is_empty());
+    if unsaved && !typed_token {
+        // A server that plex.tv lists for this very token (the "pick a
+        // discovered server" flow) is a legitimate target for it.
+        if let Ok(servers) = crate::plex_auth::list_servers_base(http, settings, plex_tv_base).await
+        {
+            if servers.iter().any(|s| normalize_base(&s.url) == base) {
+                unsaved = false;
+            }
+        }
+    }
+    let token = resolve_token(
+        settings,
+        keys::PLEX_TOKEN,
+        token_override,
+        "Plex token",
+        unsaved,
+    )
+    .await?;
     test_plex_base(http, &base, &token).await
 }
 
@@ -149,11 +205,13 @@ pub async fn test_jellyfin(
     token_override: Option<&str>,
 ) -> anyhow::Result<String> {
     let base = resolve_url(settings, keys::JELLYFIN_SERVER_URL, server_url).await?;
+    let unsaved = is_unsaved_url(settings, keys::JELLYFIN_SERVER_URL, &base).await?;
     let token = resolve_token(
         settings,
         keys::JELLYFIN_TOKEN,
         token_override,
         "Jellyfin API key",
+        unsaved,
     )
     .await?;
     test_jellyfin_base(http, &base, &token).await
@@ -195,6 +253,11 @@ async fn test_jellyfin_base(
 }
 
 /// Notify configured media servers that the source file's subtitle set changed.
+///
+/// Only the video's folder is rescanned: Plex gets a partial scan of that
+/// folder in the library that contains it, Jellyfin is told the folder
+/// changed. Paths are translated with the server's path mapping first, since
+/// the server usually sees the files under a different path than this app.
 pub async fn notify_job_done(pool: &SqlitePool, secrets: &Secrets, source_path: &Path) {
     let settings = SettingsStore::new(pool, secrets);
     let http = client();
@@ -202,11 +265,16 @@ pub async fn notify_job_done(pool: &SqlitePool, secrets: &Secrets, source_path: 
     if let Err(e) = crate::plex_auth::ping_token_if_due(http, &settings).await {
         tracing::debug!(error = %e, "plex keep-alive ping setup failed");
     }
+    let Some(folder) = source_path.parent() else {
+        return;
+    };
+    let folder = folder.to_string_lossy().to_string();
 
     match configured_pair(&settings, keys::PLEX_SERVER_URL, keys::PLEX_TOKEN).await {
         Ok(Some((base, token))) => {
-            if let Err(e) = refresh_plex(http, &base, &token, source_path).await {
-                tracing::warn!(error = %e, source = %source_path.display(), "plex refresh failed");
+            let mapped = map_for(&settings, keys::PLEX_PATH_MAP, &folder).await;
+            if let Err(e) = refresh_plex(http, &base, &token, &mapped).await {
+                tracing::warn!(error = %e, folder = %mapped, "plex refresh failed");
             }
         }
         Ok(None) => {}
@@ -215,12 +283,9 @@ pub async fn notify_job_done(pool: &SqlitePool, secrets: &Secrets, source_path: 
 
     match configured_pair(&settings, keys::JELLYFIN_SERVER_URL, keys::JELLYFIN_TOKEN).await {
         Ok(Some((base, token))) => {
-            if let Err(e) = refresh_jellyfin(http, &base, &token, source_path).await {
-                tracing::warn!(
-                    error = %e,
-                    source = %source_path.display(),
-                    "jellyfin refresh failed"
-                );
+            let mapped = map_for(&settings, keys::JELLYFIN_PATH_MAP, &folder).await;
+            if let Err(e) = refresh_jellyfin(http, &base, &token, &mapped).await {
+                tracing::warn!(error = %e, folder = %mapped, "jellyfin refresh failed");
             }
         }
         Ok(None) => {}
@@ -228,283 +293,132 @@ pub async fn notify_job_done(pool: &SqlitePool, secrets: &Secrets, source_path: 
     }
 }
 
+/// `path` as the media server sees it, per the saved path map (if any).
+async fn map_for(settings: &SettingsStore<'_>, key: &str, path: &str) -> String {
+    let raw = settings.get(key).await.ok().flatten().unwrap_or_default();
+    match transflator_config::settings::parse_path_map(&raw) {
+        Ok(rules) => transflator_config::settings::map_path(&rules, path),
+        Err(e) => {
+            tracing::warn!(error = %e, key, "ignoring invalid path mapping");
+            path.to_string()
+        }
+    }
+}
+
+/// True when `folder` is `root` or inside it (separator-insensitive; Windows
+/// drive paths compare case-insensitively).
+fn path_within(folder: &str, root: &str) -> bool {
+    let f = normalize_path(folder);
+    let r = normalize_path(root);
+    let r = r.trim_end_matches('/');
+    if r.is_empty() {
+        return false;
+    }
+    let windows = r.len() >= 2 && r.as_bytes()[1] == b':';
+    let (f, r) = if windows {
+        (f.to_lowercase(), r.to_lowercase())
+    } else {
+        (f, r.to_string())
+    };
+    f == r || f.starts_with(&format!("{r}/"))
+}
+
+/// Ask Plex to scan just `folder` in the library section that contains it.
 async fn refresh_plex(
     client: &reqwest::Client,
     base: &str,
     token: &str,
-    source: &Path,
+    folder: &str,
 ) -> anyhow::Result<()> {
-    let sections_url = format!("{base}/library/sections");
-    let sections = client
-        .get(&sections_url)
+    let resp = client
+        .get(format!("{base}/library/sections"))
         .header("X-Plex-Token", token)
         .header("Accept", "application/json")
         .send()
         .await?;
-    let status = sections.status();
+    let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("plex /library/sections returned {status}");
     }
-    let value: Value = sections.json().await?;
-    let directories = value
+    let value: Value = resp.json().await?;
+    let sections = value
         .get("MediaContainer")
         .and_then(|v| v.get("Directory"))
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
 
-    for dir in directories {
-        let Some(key) = dir.get("key").and_then(|v| v.as_str()) else {
+    // The section whose folder holds the video (deepest match wins).
+    let mut best: Option<(String, usize)> = None;
+    let mut known: Vec<String> = Vec::new();
+    for section in &sections {
+        let Some(key) = section.get("key").and_then(|v| match v {
+            Value::String(s) => Some(s.rsplit('/').next().unwrap_or(s).to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }) else {
             continue;
         };
-        let section_path = if key.starts_with('/') {
-            key.to_string()
-        } else {
-            format!("/library/sections/{key}")
-        };
-        if let Some(rating_key) =
-            find_plex_rating_key(client, base, token, &section_path, source).await?
-        {
-            let url = format!("{base}/library/metadata/{rating_key}/refresh");
-            let resp = client
-                .put(&url)
-                .header("X-Plex-Token", token)
-                .header("Accept", "application/json")
-                .send()
-                .await?;
-            let status = resp.status();
-            if status.is_success() {
-                tracing::info!(
-                    rating_key = %rating_key,
-                    source = %source.display(),
-                    "plex item refresh requested"
-                );
-                return Ok(());
-            }
-            anyhow::bail!("plex item refresh returned {status}");
-        }
-    }
-
-    tracing::warn!(
-        source = %source.display(),
-        "plex item not found; no refresh sent"
-    );
-    Ok(())
-}
-
-async fn find_plex_rating_key(
-    client: &reqwest::Client,
-    base: &str,
-    token: &str,
-    section_path: &str,
-    source: &Path,
-) -> anyhow::Result<Option<String>> {
-    let target = normalize_path(&source.to_string_lossy());
-    let filename = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string());
-    const PAGE_SIZE: usize = 1000;
-    let mut start = 0usize;
-    let mut filename_match: Option<String> = None;
-    let mut ambiguous = false;
-
-    for _ in 0..1000 {
-        let url = format!(
-            "{base}{section_path}/allLeaves?includeElements=Media&X-Plex-Container-Size={PAGE_SIZE}&X-Plex-Container-Start={start}"
-        );
-        let resp = client
-            .get(&url)
-            .header("X-Plex-Token", token)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            tracing::debug!(
-                section = %section_path,
-                status = %status,
-                "plex allLeaves query failed"
-            );
-            break;
-        }
-        let value: Value = resp.json().await?;
-        let metadata = value
-            .get("MediaContainer")
-            .and_then(|v| v.get("Metadata"))
+        let locations = section
+            .get("Location")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        if metadata.is_empty() {
-            break;
-        }
-
-        for item in &metadata {
-            let Some(rating_key) = item
-                .get("ratingKey")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-            else {
+        for loc in locations {
+            let Some(root) = loc.get("path").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Some(media_items) = item.get("Media").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for media_item in media_items {
-                let parts = media_item
-                    .get("Part")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for part in parts {
-                    let Some(file) = part.get("file").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let candidate = normalize_path(file);
-                    if candidate == target {
-                        return Ok(Some(rating_key));
-                    }
-                    if let Some(name) = &filename {
-                        if candidate.ends_with(&format!("/{}", name)) {
-                            match &filename_match {
-                                None => filename_match = Some(rating_key.clone()),
-                                Some(prev) if prev == &rating_key => {}
-                                Some(_) => {
-                                    ambiguous = true;
-                                    filename_match = None;
-                                }
-                            }
-                        }
-                    }
-                }
+            known.push(root.to_string());
+            if path_within(folder, root) && best.as_ref().is_none_or(|(_, len)| root.len() > *len) {
+                best = Some((key.clone(), root.len()));
             }
         }
-
-        start += metadata.len();
-        if metadata.len() < PAGE_SIZE {
-            break;
-        }
     }
-
-    if ambiguous {
-        return Ok(None);
-    }
-    Ok(filename_match)
-}
-
-async fn refresh_jellyfin(
-    client: &reqwest::Client,
-    base: &str,
-    token: &str,
-    source: &Path,
-) -> anyhow::Result<()> {
-    let target = normalize_path(&source.to_string_lossy());
-    let filename = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string());
-    const PAGE_SIZE: usize = 500;
-    let mut start = 0usize;
-    let mut filename_match: Option<String> = None;
-    let mut ambiguous = false;
-
-    for _ in 0..2000 {
-        let url = format!(
-            "{base}/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path&Limit={PAGE_SIZE}&StartIndex={start}&EnableTotalRecordCount=false"
-        );
-        let resp = client
-            .get(&url)
-            .header("X-Emby-Token", token)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("jellyfin /Items returned {status}");
-        }
-        let value: Value = resp.json().await?;
-        let items = value
-            .get("Items")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if items.is_empty() {
-            break;
-        }
-
-        for item in &items {
-            let Some(id) = item.get("Id").and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            }) else {
-                continue;
-            };
-            let Some(path) = item.get("Path").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let candidate = normalize_path(path);
-            if candidate == target {
-                return refresh_jellyfin_item(client, base, token, &id).await;
-            }
-            if let Some(name) = &filename {
-                if candidate.ends_with(&format!("/{}", name)) {
-                    match &filename_match {
-                        None => filename_match = Some(id),
-                        Some(prev) if prev == &id => {}
-                        Some(_) => {
-                            ambiguous = true;
-                            filename_match = None;
-                        }
-                    }
-                }
-            }
-        }
-
-        start += items.len();
-        if items.len() < PAGE_SIZE {
-            break;
-        }
-    }
-
-    if ambiguous {
+    let Some((section, _)) = best else {
         tracing::warn!(
-            source = %source.display(),
-            "jellyfin filename match was ambiguous; no refresh sent"
+            folder,
+            plex_folders = ?known,
+            "folder is not inside any Plex library; set the Plex path mapping in Settings"
         );
         return Ok(());
-    }
-    if let Some(id) = filename_match {
-        return refresh_jellyfin_item(client, base, token, &id).await;
-    }
+    };
 
-    tracing::warn!(
-        source = %source.display(),
-        "jellyfin item not found; no refresh sent"
-    );
-    Ok(())
-}
-
-async fn refresh_jellyfin_item(
-    client: &reqwest::Client,
-    base: &str,
-    token: &str,
-    id: &str,
-) -> anyhow::Result<()> {
-    let url = format!("{base}/Items/{id}/Refresh");
     let resp = client
-        .post(&url)
-        .header("X-Emby-Token", token)
+        .get(format!("{base}/library/sections/{section}/refresh"))
+        .query(&[("path", folder)])
+        .header("X-Plex-Token", token)
         .header("Accept", "application/json")
         .send()
         .await?;
     let status = resp.status();
-    if status.is_success() {
-        tracing::info!(item_id = %id, "jellyfin item refresh requested");
-        Ok(())
-    } else {
-        anyhow::bail!("jellyfin item refresh returned {status}");
+    if !status.is_success() {
+        anyhow::bail!("plex partial scan returned {status}");
     }
+    tracing::info!(section = %section, folder, "plex folder scan requested");
+    Ok(())
+}
+
+/// Tell Jellyfin that `folder` changed, so it rescans just that folder.
+async fn refresh_jellyfin(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    folder: &str,
+) -> anyhow::Result<()> {
+    let resp = client
+        .post(format!("{base}/Library/Media/Updated"))
+        .header("X-Emby-Token", token)
+        .json(&serde_json::json!({
+            "Updates": [{ "Path": folder, "UpdateType": "Modified" }]
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("jellyfin /Library/Media/Updated returned {status}");
+    }
+    tracing::info!(folder, "jellyfin folder update reported");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -512,7 +426,7 @@ mod tests {
     use super::*;
     use axum::extract::State;
     use axum::http::StatusCode;
-    use axum::routing::{get, post, put};
+    use axum::routing::{get, post};
     use axum::Router;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -561,128 +475,102 @@ mod tests {
         axum::Json(serde_json::json!({
             "MediaContainer": {
                 "Directory": [
-                    { "key": "/library/sections/1" }
+                    { "key": "1", "title": "TV", "Location": [ { "path": "/data/tv" } ] },
+                    { "key": "2", "title": "Anime", "Location": [ { "path": "/data/tv/anime" } ] },
+                    { "key": "3", "title": "Movies", "Location": [ { "path": "/data/movies" } ] }
                 ]
             }
         }))
     }
 
-    async fn plex_all_leaves(State(calls): State<Calls>) -> axum::Json<Value> {
-        calls
-            .list
-            .lock()
-            .await
-            .push("/library/sections/1/allLeaves".to_string());
-        axum::Json(serde_json::json!({
-            "MediaContainer": {
-                "Metadata": [
-                    {
-                        "ratingKey": "42",
-                        "Media": [
-                            {
-                                "Part": [
-                                    { "file": "/media/Show/Episode.mkv" }
-                                ]
-                            }
-                        ]
-                    }
-                ]
-            }
-        }))
-    }
-
-    async fn plex_refresh(State(calls): State<Calls>) -> StatusCode {
-        calls
-            .list
-            .lock()
-            .await
-            .push("/library/metadata/42/refresh".to_string());
-        StatusCode::NO_CONTENT
+    async fn plex_section_refresh(
+        State(calls): State<Calls>,
+        axum::extract::Path(id): axum::extract::Path<String>,
+        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    ) -> StatusCode {
+        calls.list.lock().await.push(format!(
+            "/library/sections/{id}/refresh?path={}",
+            q.get("path").cloned().unwrap_or_default()
+        ));
+        StatusCode::OK
     }
 
     fn plex_router(calls: Calls) -> Router {
         Router::new()
             .route("/library/sections", get(plex_sections))
-            .route("/library/sections/1/allLeaves", get(plex_all_leaves))
-            .route("/library/metadata/42/refresh", put(plex_refresh))
+            .route("/library/sections/{id}/refresh", get(plex_section_refresh))
             .with_state(calls)
     }
 
-    async fn jellyfin_items(State(calls): State<Calls>) -> axum::Json<Value> {
-        calls.list.lock().await.push("/Items".to_string());
-        axum::Json(serde_json::json!({
-            "Items": [
-                {
-                    "Id": "abc",
-                    "Path": "/media/Show/Episode.mkv"
-                }
-            ]
-        }))
-    }
-
-    async fn jellyfin_refresh(State(calls): State<Calls>) -> StatusCode {
+    async fn jellyfin_updated(
+        State(calls): State<Calls>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> StatusCode {
         calls
             .list
             .lock()
             .await
-            .push("/Items/abc/Refresh".to_string());
+            .push(format!("/Library/Media/Updated {body}"));
         StatusCode::NO_CONTENT
     }
 
     fn jellyfin_router(calls: Calls) -> Router {
         Router::new()
-            .route("/Items", get(jellyfin_items))
-            .route("/Items/abc/Refresh", post(jellyfin_refresh))
+            .route("/Library/Media/Updated", post(jellyfin_updated))
             .with_state(calls)
     }
 
+    #[test]
+    fn folder_matching_respects_boundaries() {
+        assert!(path_within("/data/tv/Show", "/data/tv"));
+        assert!(path_within("/data/tv", "/data/tv/"));
+        assert!(!path_within("/data/tvshows/Show", "/data/tv"));
+        assert!(path_within(r"D:\TV\Show", "d:/tv"));
+        assert!(!path_within("/x", ""));
+    }
+
     #[tokio::test]
-    async fn plex_refresh_uses_all_leaves_and_matching_file() {
+    async fn plex_scans_only_the_folder_in_the_deepest_library() {
         let calls = Calls::new();
         let (base, server) = start_server(plex_router(calls.clone())).await;
-
-        refresh_plex(
-            client(),
-            &base,
-            "token",
-            Path::new("/media/Show/Episode.mkv"),
-        )
-        .await
-        .unwrap();
-
+        refresh_plex(client(), &base, "token", "/data/tv/anime/Show")
+            .await
+            .unwrap();
+        refresh_plex(client(), &base, "token", "/elsewhere/Show")
+            .await
+            .unwrap();
         let recorded = calls.list.lock().await.clone();
         server.abort();
         assert_eq!(
             recorded,
             vec![
                 "/library/sections",
-                "/library/sections/1/allLeaves",
-                "/library/metadata/42/refresh"
+                "/library/sections/2/refresh?path=/data/tv/anime/Show",
+                // Not inside any library: no scan is sent.
+                "/library/sections",
             ]
         );
     }
 
     #[tokio::test]
-    async fn jellyfin_refresh_uses_items_and_matching_path() {
+    async fn jellyfin_is_told_the_folder_changed() {
         let calls = Calls::new();
         let (base, server) = start_server(jellyfin_router(calls.clone())).await;
-
-        refresh_jellyfin(
-            client(),
-            &base,
-            "token",
-            Path::new("/media/Show/Episode.mkv"),
-        )
-        .await
-        .unwrap();
-
+        refresh_jellyfin(client(), &base, "token", "/data/tv/Show")
+            .await
+            .unwrap();
         let recorded = calls.list.lock().await.clone();
         server.abort();
-        assert_eq!(recorded, vec!["/Items", "/Items/abc/Refresh"]);
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0].contains(r#""Path":"/data/tv/Show""#),
+            "{recorded:?}"
+        );
+        assert!(recorded[0].contains(r#""UpdateType":"Modified""#));
     }
 
     #[tokio::test]
-    async fn notify_job_done_calls_configured_servers() {
+    async fn notify_job_done_maps_paths_and_calls_configured_servers() {
         let dir = tempfile::tempdir().unwrap();
         let pool = db::init_pool(&dir.path().join("t.db")).await.unwrap();
         let secrets = Secrets::from_app_secret("test-secret");
@@ -703,11 +591,19 @@ mod tests {
             .await
             .unwrap();
         settings
+            .set(keys::PLEX_PATH_MAP, "/media=/data/tv")
+            .await
+            .unwrap();
+        settings
             .set(keys::JELLYFIN_SERVER_URL, &jellyfin_base)
             .await
             .unwrap();
         settings
             .set_secret(keys::JELLYFIN_TOKEN, "jellyfin-token")
+            .await
+            .unwrap();
+        settings
+            .set(keys::JELLYFIN_PATH_MAP, r"/media=D:\TV")
             .await
             .unwrap();
 
@@ -718,13 +614,16 @@ mod tests {
         plex_server.abort();
         jellyfin_server.abort();
 
-        assert!(plex_recorded
-            .iter()
-            .any(|c| c == "/library/sections/1/allLeaves"));
-        assert!(plex_recorded
-            .iter()
-            .any(|c| c == "/library/metadata/42/refresh"));
-        assert!(jellyfin_recorded.iter().any(|c| c == "/Items/abc/Refresh"));
+        assert!(
+            plex_recorded
+                .iter()
+                .any(|c| c == "/library/sections/1/refresh?path=/data/tv/Show"),
+            "{plex_recorded:?}"
+        );
+        assert!(
+            jellyfin_recorded[0].contains(r#""Path":"D:\\TV\\Show""#),
+            "{jellyfin_recorded:?}"
+        );
     }
 
     async fn plex_identity(State(calls): State<Calls>) -> axum::Json<Value> {
@@ -791,6 +690,53 @@ mod tests {
         server.abort();
         assert_eq!(message, "Connected to Jellyfin 10.9.0");
         assert_eq!(calls.list.lock().await.as_slice(), &["/system/info"]);
+    }
+
+    #[tokio::test]
+    async fn stored_token_is_never_sent_to_an_unsaved_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = db::init_pool(&dir.path().join("t.db")).await.unwrap();
+        let secrets = Secrets::from_app_secret("test-secret");
+        let settings = SettingsStore::new(&pool, &secrets);
+
+        let calls = Calls::new();
+        let (base, server) = start_server(plex_test_router(calls.clone())).await;
+        settings
+            .set(keys::PLEX_SERVER_URL, "http://saved-plex:32400")
+            .await
+            .unwrap();
+        settings
+            .set_secret(keys::PLEX_TOKEN, "stored-plex-token")
+            .await
+            .unwrap();
+        settings
+            .set(keys::JELLYFIN_SERVER_URL, "http://saved-jf:8096")
+            .await
+            .unwrap();
+        settings
+            .set_secret(keys::JELLYFIN_TOKEN, "stored-jf-key")
+            .await
+            .unwrap();
+
+        // A different URL without a token is refused before any request to
+        // it (plex.tv, here unreachable, does not list it either).
+        let err = test_plex_with(client(), &settings, Some(&base), None, "http://127.0.0.1:9")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not saved yet"), "{err}");
+        let err = test_jellyfin(client(), &settings, Some(&base), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not saved yet"), "{err}");
+        assert!(calls.list.lock().await.is_empty());
+
+        // With an explicit token the unsaved URL may be tested.
+        test_plex(client(), &settings, Some(&base), Some("typed-token"))
+            .await
+            .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

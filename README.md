@@ -1,273 +1,499 @@
 # TranSFlator
 
-A self-hosted web app for translating embedded video subtitles. Browse a media
-library, pick a video, and TranSFlator extracts its subtitle track with
-`ffmpeg`, auto-detects and normalizes the encoding, then translates it with
-[llm-subtrans](https://github.com/machinewrapped/llm-subtrans) into your target
-language using any of several LLM providers. The translated subtitle is written
-back next to the source file and is downloadable from the UI.
+[![CI and container](https://github.com/zlx64/TranSFlator/actions/workflows/publish-container.yml/badge.svg)](https://github.com/zlx64/TranSFlator/actions/workflows/publish-container.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Built for a single household or small group of self-hosters running this next
-to a Jellyfin/Plex/Emby-style folder layout, who want foreign-language shows
-translated to their preferred language without doing it by hand in a GUI tool.
+A self-hosted web app that translates the subtitles inside your videos.
+
+Browse your media library, pick a video, choose a language and a model.
+TranSFlator pulls the subtitle track out with `ffmpeg`, fixes its text
+encoding, translates it with
+[llm-subtrans](https://github.com/machinewrapped/llm-subtrans) and saves the
+result next to the video, where Plex and Jellyfin find it. You can also
+download it from the web page.
+
+It is built for a household or a small group of self-hosters who keep a
+Plex/Jellyfin-style library and want foreign-language shows in their own
+language without doing it by hand.
+
+**Contents:** [Features](#features) · [Quick start](#quick-start) ·
+[Configuration](#configuration) · [Login](#login) ·
+[Plex and Jellyfin](#plex-and-jellyfin) · [Reverse proxy](#reverse-proxy) ·
+[Health checks](#health-checks) · [Logs](#logs) ·
+[Updating](#updating) · [Verifying the image](#verifying-the-image) ·
+[Providers](#supported-providers) · [Troubleshooting](#troubleshooting) ·
+[Development](#development) · [Architecture](#architecture)
 
 ## Features
 
-- **Library browsing** — drill into one or more read-only media roots; folders
-  and video files only, with per-file stream badges and filename search.
-- **Smart stream picking** — `ffprobe` classifies each subtitle track
-  (text vs. image-based, language, title, default/forced). Exactly one
-  text-based track is auto-selected; multiple tracks show a disambiguated
-  picker; image-only tracks are labeled "OCR required"; zero tracks offer an
-  external `.srt`/`.ass`/`.vtt` upload.
-- **Lossless extraction** — `ffmpeg -map 0:s:<n> -c:s srt` (subtitle stream
-  only; video/audio are never re-encoded), with timeout enforcement and
-  cleanup of partial output on failure.
-- **Encoding normalization** — non-UTF-8 subtitles (CP1251 Cyrillic, Shift-JIS
-  anime fan subs, …) are auto-detected and transcoded to UTF-8 before
-  translation.
-- **Live progress** — batch progress and raw logs stream to the UI over
-  WebSockets; jobs can be canceled (the child process is actually killed) or
-  retried (re-run / re-translate / re-parse).
-- **Robust job lifecycle** — SQLite-persisted jobs with bounded concurrency,
-  fail-fast on missing API keys, bounded auto-retry on transient (429/timeout)
-  provider errors, and graceful shutdown that drains in-flight jobs and marks
-  stragglers resumable. Interrupted jobs (e.g. after a container restart) are
-  detected on boot and offer one-click resume.
-- **Configurable output** — naming pattern, overwrite/suffix/skip behavior, and
-  default target language, all settable in the UI.
-- **Safe to expose on a LAN** — optional shared access token gates the whole
-  API/UI; API keys are encrypted at rest and never logged or shown in plaintext.
+- **Library browsing**: one or more media folders, with video thumbnails,
+  subtitle badges per file and search by file name.
+- **Smart track picking**: `ffprobe` sorts each subtitle track into text or
+  image, with language, title and default/forced flags. A single text track is
+  picked for you, several tracks get a picker, image-only tracks are marked
+  "OCR required", and videos without subtitles accept an uploaded
+  `.srt`/`.ass`/`.vtt`.
+- **Lossless extraction**: only the subtitle stream is copied out; video and
+  audio are never re-encoded.
+- **Encoding repair**: subtitles in legacy encodings (CP1251 Cyrillic,
+  Shift-JIS anime fansubs and so on) are detected and converted to UTF-8.
+- **Live progress**: progress and the translator's log stream to the page as
+  they happen. A reload or reconnect shows the full log without gaps or
+  duplicates.
+- **Reliable jobs**: jobs are stored in SQLite with a concurrency limit.
+  Missing API keys fail fast, rate limits and timeouts are retried, and cancel
+  really stops the translator. Jobs cut off by a restart are marked
+  interrupted and can be resumed with one click. Finished jobs can be rerun,
+  retranslated or re-parsed.
+- **Your naming rules**: output file pattern, overwrite / add suffix / skip,
+  and default language, all set in the web UI.
+- **Plex and Jellyfin refresh**: when a job finishes, the server rescans just
+  that video's folder, with path mapping if the server sees your files under
+  different paths.
+- **Login built in**: a local account created on first run, plus an optional
+  API token for scripts. It can be turned off with `AUTH_ENABLED=false`. API
+  keys are encrypted at rest and never logged or shown in full.
+- **Container ready**: health check, non-root user, and published images with
+  an SBOM and signed build provenance.
 
 ## How it works
 
 ```
-Browser (React SPA) ──HTTP/WS──► Rust backend (axum)
-                                    │  ├─ ffprobe / ffmpeg (subprocess, timeouts)
-                                    │  ├─ SQLite (sqlx): jobs, settings, media cache
-                                    │  └─ bounded-concurrency job queue
-                                    └─► llm-subtrans (Python, subprocess) ──► provider API
-Mounted media volume (read-only)  +  data volume (read-write: DB + output)
+Browser (React app) ──HTTP/WebSocket──► Rust server (axum)
+                                          ├─ ffprobe / ffmpeg (with timeouts)
+                                          ├─ SQLite: jobs, settings, accounts, cache
+                                          ├─ job queue (limited concurrency)
+                                          └─► llm-subtrans (Python) ──► LLM provider API
+Media volume (read-write: subtitles are saved next to videos)
+Data volume (database, logs, thumbnails, temporary files)
 ```
 
-Pipeline per job: **probe** (`ffprobe`) → **classify/select** the subtitle
-stream → **extract** (`ffmpeg`) → **normalize** to UTF-8 → **translate**
-(`llm-subtrans`, with progress parsed from its log) → **write** output next to
-the source. Every step is streamed to the UI and persisted to SQLite.
+Each job runs: **probe** the video → **pick** the subtitle track →
+**extract** it → **convert** it to UTF-8 → **translate** it → **write** the
+result next to the video → **notify** Plex/Jellyfin. Every step is streamed to
+the page and saved in the database.
 
-## Quick start (Docker)
+## Quick start
 
-Prerequisites: Docker + Docker Compose, and a folder of videos.
+You need Docker with Docker Compose, and a folder of videos.
+
+### Run the published image
+
+Images for `linux/amd64` are published to GitHub Container Registry after
+every passing build of `main` (`latest`) and for each release tag (`1.2.3`,
+`1.2`).
+
+```yaml
+# compose.yml
+services:
+  transflator:
+    image: ghcr.io/zlx64/transflator:latest
+    container_name: transflator
+    ports:
+      - "8080:8080"
+    environment:
+      MEDIA_ROOTS: /media
+      APP_SECRET: change-me   # openssl rand -hex 32
+    volumes:
+      - /path/to/your/media:/media   # must be writable
+      - transflator-data:/data
+    restart: unless-stopped
+volumes:
+  transflator-data:
+```
 
 ```bash
-# 1. Put your media library somewhere (or create ./media).
-# 2. Configure.
-cp .env.example .env
-#    edit .env: set APP_SECRET (openssl rand -hex 32) and any provider keys
-#    you want to pre-seed, and point MEDIA_ROOT_HOST at your library.
-# 3. Build and run.
-docker compose -f docker/docker-compose.yml up -d --build
-# 4. Open http://localhost:8080
+docker compose up -d
 ```
 
-The image is a multi-stage build (Rust release → Vite frontend → Python
-runtime with `ffmpeg` and a **pinned** `llm-subtrans` tag). It runs as an
-unprivileged user and exposes a `/api/healthz` healthcheck.
+The health check is built into the image, so `docker ps` shows the container
+as `healthy` once it is ready.
 
-> **Provider keys** can be pre-seeded via the environment (see below) or set
-> later in the **Settings** UI, where they are stored encrypted in the DB.
+### Build it yourself
+
+```bash
+cp .env.example .env
+# Edit .env: set APP_SECRET (openssl rand -hex 32) and point MEDIA_ROOT_HOST
+# at your library. Provider keys can go here or in Settings later.
+docker compose -f docker/docker-compose.yml up -d --build
+```
+
+### First steps
+
+1. Open `http://localhost:8080`.
+2. **Create the admin account right away.** Until it exists, anyone who can
+   reach the page can create it.
+3. Add a provider API key in **Settings** (or point the *Custom* provider at a
+   local model server).
+4. Pick a video in **Library** and start a translation.
+
+The image is a multi-stage build on Debian trixie: Rust 1.100 for the server,
+Node 26 for the frontend build, and a Python 3.15 runtime with `ffmpeg` and a
+**pinned** `llm-subtrans` release (1.8.0 by default). It runs as an
+unprivileged user (uid 10001).
 
 ## Configuration
 
-All configuration is via environment variables with sane defaults; the
-overridable ones (provider keys, concurrency, default target language, output
-pattern, overwrite behavior, auth token) are also editable in the Settings UI.
-See `.env.example` for the full annotated list. The key ones:
+Everything is set with environment variables. Provider keys, concurrency,
+default language, output pattern, overwrite behavior and the API token can
+also be changed in **Settings**. `.env.example` lists every variable with
+notes. The main ones:
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP_SECRET` | *(dev fallback)* | Secret used to encrypt stored API keys (AES-256-GCM, key = SHA-256 of this). Set a strong value in production. |
-| `AUTH_TOKEN` | *(empty = open)* | When set, all `/api/*` and WS requests require `Authorization: Bearer <token>` (WS via `?token=`). |
-| `PORT` | `8080` | Host port the app is published on. |
-| `LOG_LEVEL` | `info` | `error` \| `warn` \| `info` \| `debug` \| `trace`. |
-| `MEDIA_ROOT_HOST` | `./media` | Host path mounted read-only at `/media`. |
-| `CONCURRENCY` | `1` | Max concurrent translation jobs. |
-| `OUTPUT_PATTERN` | `{name}.{lang}.srt` | Output filename pattern. Placeholders: `{name}` `{lang}` `{ext}`. |
-| `OVERWRITE_BEHAVIOR` | `suffix` | `overwrite` \| `suffix` (auto `-2`, `-3`, …) \| `skip`. |
-| `DEFAULT_TARGET_LANGUAGE` | `English` | Default target language for new jobs. |
-| `LLM_SUBTRANS_VERSION` | `1.6.1` | Pinned llm-subtrans release tag (build arg). |
-| `FFPROBE_TIMEOUT_SECS` | `30` | `ffprobe` subprocess timeout. |
-| `FFMPEG_TIMEOUT_SECS` | `300` | `ffmpeg` extraction timeout. |
-| `OPENROUTER_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` / `MISTRAL_API_KEY` | *(empty)* | Optional pre-seed of provider keys (normally set in Settings). |
+| `APP_SECRET` | *(insecure dev value)* | Encrypts stored API keys (AES-256-GCM). **Set a strong value.** Changing it later makes saved keys unreadable. |
+| `AUTH_ENABLED` | `true` | Require login. `false` opens the app to anyone who can reach it. |
+| `COOKIE_SECURE` | `false` | Mark the login cookie `Secure`. Set `true` behind HTTPS. |
+| `ALLOWED_ORIGINS` | *(empty)* | Extra public addresses, comma-separated, for proxies that pass neither `Host` nor `X-Forwarded-Host`. See [Reverse proxy](#reverse-proxy). |
+| `AUTH_TOKEN` | *(empty)* | API token for scripts (`Authorization: Bearer <token>`). Also in Settings. |
+| `PORT` | `8080` | Port the server listens on (and, in the bundled compose file, the host port). |
+| `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace`. |
+| `MEDIA_ROOT_HOST` | `./media` | Host folder mounted at `/media` (bundled compose file). |
+| `MEDIA_ROOTS` | `/media` | Media folders inside the container, separated by `;`. Mount more volumes to browse several libraries. |
+| `DATA_DIR` / `DB_PATH` | `/data`, `/data/transflator.db` | Database, logs, thumbnails and temporary files. |
+| `CONCURRENCY` | `1` | Translation jobs running at once. |
+| `OUTPUT_PATTERN` | `{name}.{lang}.srt` | Output file name. Placeholders: `{name}` `{lang}` `{ext}`. |
+| `OVERWRITE_BEHAVIOR` | `suffix` | `overwrite`, `suffix` (adds `-2`, `-3`, …) or `skip`. |
+| `DEFAULT_TARGET_LANGUAGE` | `English` | Default language for new jobs. |
+| `LLM_SUBTRANS_VERSION` | `1.8.0` | llm-subtrans release used by the build (build argument). |
+| `FFPROBE_TIMEOUT_SECS` | `30` | `ffprobe` time limit. |
+| `FFMPEG_TIMEOUT_SECS` | `300` | `ffmpeg` extraction time limit. |
+| `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `MISTRAL_API_KEY` | *(empty)* | Optional provider keys. Usually set in Settings instead. |
 
-## Volume mounts
+### Volumes
 
-Two volumes, defined in `docker/docker-compose.yml`:
+| Mount | Container path | Purpose |
+|---|---|---|
+| Your library | `/media` | **Read-write**: translated subtitles are saved next to each video. Nothing else is changed. |
+| `transflator-data` | `/data` | The SQLite database (settings, jobs, accounts), logs, thumbnails and temporary subtitle files (removed with their job). |
 
-| Mount | Container path | Mode | Purpose |
-|---|---|---|---|
-| `${MEDIA_ROOT_HOST:-./media}` | `/media` | **read-only** | Your media library. The app never writes here. |
-| `transflator-data` (named volume) | `/data` | **read-write** | The SQLite DB (`/data/transflator.db`), extracted/uploaded subtitle working files, and the `uploads/` dir for externally-uploaded subtitles. |
+If the library is mounted read-only, jobs fail with a clear permission error.
 
-Translated output is written **next to the source video** inside the media
-mount, so for the output to be persisted you should mount a directory the
-container can write to (e.g. a read-write bind mount, or a library share that
-permits writes). The read-only default is the safe choice; if your library is
-truly read-only, the output write will fail with a clear permission message
-(§6.9) rather than a crash.
+## Login
 
-## Authentication
+Login is on by default. The first visit asks you to create the admin account;
+after that you get a login page. Passwords are hashed with Argon2id. Sessions
+are HttpOnly, SameSite=Strict cookies that last 30 days. Five wrong passwords
+for one user lock it for 15 minutes. Change your password in **Settings**.
 
-By default the app is open (for local/dev use). To gate it — recommended if you
-expose it on a LAN, since it has filesystem read access and holds paid-API
-credentials — set `AUTH_TOKEN`. Every `/api/*` request and WebSocket connection
-then requires the token (WS via the `?token=` query param). The frontend prompts
-for it on a `401` and keeps it in memory/localStorage.
+**Locked out or forgot the password?** Reset it from inside the container.
+This also logs that user out everywhere and lifts the lockout:
+
+```bash
+docker exec -it transflator transflator reset-password admin   # asks for a new password (empty = random)
+docker exec transflator transflator list-users                 # shows the account names
+```
+
+Scripts can use an API token instead: set `AUTH_TOKEN` (or the token in
+Settings) and send `Authorization: Bearer <token>`. Tokens in the URL are not
+accepted.
+
+Requests from another site (a different `Origin`) are always refused, even with
+login turned off.
+
+Set `AUTH_ENABLED=false` only on a trusted network or behind a proxy that
+already handles login.
+
+## Plex and Jellyfin
+
+In **Settings → Media server notifications**:
+
+- **Plex**: click *Connect with Plex* to sign in through plex.tv, then pick
+  your server from the list (or type its URL). *Test* checks the connection.
+- **Jellyfin**: enter the server URL and an API key (Jellyfin dashboard → API
+  Keys), then *Test*.
+
+After each finished job only the video's folder is rescanned:
+
+- **Plex** gets a partial scan (`/library/sections/{id}/refresh?path=…`) of the
+  library that contains the folder.
+- **Jellyfin** is told the folder changed (`POST /Library/Media/Updated`).
+
+**Path mapping.** Plex or Jellyfin often see your files under a different path
+than this container, for example `/media/Show` here and `/data/tv/Show` in
+Plex. Add one rule per line in *Plex path mapping* or *Jellyfin path mapping*,
+written as `path in this app=path on the server`:
+
+```
+/media=/data/tv
+/media/movies=D:\Movies
+```
+
+The longest matching rule wins. A Windows server path (`D:\…` or `\\nas\…`)
+gets backslashes. Leave the field empty when both see the same paths. If the
+folder isn't inside any Plex library, the log lists Plex's library folders so
+you can fix the mapping. A failed refresh never fails the job, and saved
+tokens are only ever sent to the saved server URL.
+
+## Reverse proxy
+
+The app checks that browser requests come from the address you opened it at.
+Behind a reverse proxy it reads that address from the `Host` header, or from
+`X-Forwarded-Host` / `Forwarded` if the proxy rewrites `Host`. Caddy, Traefik
+and Nginx Proxy Manager work out of the box. The proxy must also pass
+WebSocket upgrades (live job progress).
+
+```caddy
+subs.example.com {
+    reverse_proxy transflator:8080
+}
+```
+
+```nginx
+location / {
+    proxy_pass http://transflator:8080;
+    proxy_set_header Host $http_host;               # keeps the port too
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    client_max_body_size 12m;   # subtitle uploads are up to 10 MB
+}
+```
+
+When the proxy serves HTTPS, set `COOKIE_SECURE=true`. If your proxy can't
+pass the host, list the public address in `ALLOWED_ORIGINS` (for example
+`ALLOWED_ORIGINS=https://subs.example.com`). When a request is refused, the log
+shows the `Origin`, `Host` and `X-Forwarded-Host` it saw.
+
+## Health checks
+
+`GET /api/healthz` needs no login. It returns `200` when the server answers
+and its database responds, and `503` otherwise:
+
+```json
+{"status":"ok","service":"transflator","version":"0.1.0","database":"ok","time":"2026-12-10T08:00:00Z"}
+```
+
+The image has a Docker `HEALTHCHECK` that runs `transflator healthcheck`
+inside the container. It calls that endpoint on the configured `PORT`, so no
+`curl` is needed in the image. The bundled compose file uses the same check.
+Use it to wait for the app to be ready:
+
+```bash
+docker inspect -f '{{.State.Health.Status}}' transflator   # starting / healthy / unhealthy
+docker exec transflator transflator healthcheck            # run the check by hand
+```
+
+The **Health** page in the app also shows whether `ffmpeg`, `ffprobe`, Python
+and llm-subtrans were found.
+
+## Logs
+
+Logs go to the container output (`docker logs transflator`) and to daily files
+in `/data/logs` (15 days are kept). The **Health** page lists the files for
+download. Each job's page shows the translator's own log live. Set
+`LOG_LEVEL=debug` for more detail.
+
+## Updating
+
+```bash
+docker compose pull && docker compose up -d     # published image
+docker compose -f docker/docker-compose.yml up -d --build   # self-built
+```
+
+The database is upgraded automatically at startup. Your settings, accounts
+and job history live in the `/data` volume and are kept.
+
+Dependencies are kept current by Dependabot (`.github/dependabot.yml`). Each
+week it opens pull requests for Rust crates, npm packages, Docker base images
+and GitHub Actions. Minor and patch updates are grouped, and major updates
+get their own pull request. Every pull request runs the full test suite.
+llm-subtrans is pinned by `LLM_SUBTRANS_VERSION` and updated by hand.
+
+## Verifying the image
+
+Published images come with:
+
+- **Build provenance** (SLSA) and an **SBOM** stored by BuildKit next to the
+  image in GHCR.
+- **Signed GitHub artifact attestations** for the provenance and an SPDX SBOM,
+  created by the CI run that built the image. The SBOM is also attached to
+  that run as a build artifact.
+
+Check that an image was built by this repository's workflow:
+
+```bash
+gh attestation verify oci://ghcr.io/zlx64/transflator:latest --owner zlx64
+```
+
+Inspect the SBOM and provenance stored with the image:
+
+```bash
+docker buildx imagetools inspect ghcr.io/zlx64/transflator:latest --format '{{ json .SBOM }}'
+docker buildx imagetools inspect ghcr.io/zlx64/transflator:latest --format '{{ json .Provenance }}'
+```
 
 ## Supported providers
 
-Mirrors llm-subtrans's own provider list 1:1 (FR-11):
+The same providers llm-subtrans supports:
 
-| Provider | ID | API key env var | Notes |
+| Provider | ID | API key variable | Notes |
 |---|---|---|---|
 | OpenAI | `openai` | `OPENAI_API_KEY` | supports a custom base URL |
 | Google Gemini | `gemini` | `GEMINI_API_KEY` | |
 | Anthropic Claude | `claude` | `ANTHROPIC_API_KEY` | |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | supports a custom base URL |
 | Mistral | `mistral` | `MISTRAL_API_KEY` | supports a custom server URL |
-| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `--auto` or a specific model |
-| Custom (OpenAI-compatible) | `custom` | *(via `-k`, or none for local)* | point at any OpenAI-compatible server (e.g. a local model) |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | automatic routing or a specific model |
+| Custom (OpenAI-compatible) | `custom` | *(optional)* | any OpenAI-compatible server, such as a local model; no key needed for a local server |
 
-Set keys in the **Settings** UI (encrypted at rest) or pre-seed them via the
-environment. `custom` needs no key for a local server.
+Keys set in **Settings** are encrypted at rest. For the named providers the
+key is passed to the translator in its environment, never on the command line.
+The *Custom* provider has no fixed variable name, so its optional key is
+passed with `-k`.
 
-## Adding a new translation provider
+## Troubleshooting
 
-Providers map 1:1 to llm-subtrans scripts, so adding one is a small, contained
-change in the `translate` crate:
-
-1. **Add the variant** to `Provider` in
-   `backend/crates/translate/src/provider.rs` and implement each method:
-   - `script_name()` — the llm-subtrans script under `scripts/` (e.g.
-     `myprov-subtrans.py`, or reuse `llm-subtrans.py` for an OpenAI-compatible
-     server).
-   - `env_key()` — the env var llm-subtrans reads for the key, or `None` if the
-     key is passed via `-k` / not needed.
-   - `requires_api_key()` — `false` for keyless/local providers.
-   - `as_str()` / `label()` / `parse()` — the stable id, the UI label, and the
-     accepted input strings.
-   - Add it to `all()` (this drives the Settings + new-job provider dropdowns,
-     so the UI updates automatically).
-2. **Map the flags** in `build_command()` (
-   `backend/crates/translate/src/command.rs`). This is a pure, exhaustively
-   unit-tested function (D1/D2) that turns `TranslateOptions` into the exact
-   script + args + env. Add your provider's provider-specific flags here and,
-   if it has a key, inject it as an **environment variable** (never on the
-   command line — D2).
-3. **Pre-seed the key** (optional): add `MYPROV_API_KEY` to `.env.example` and
-   to the `environment:` block of `docker/docker-compose.yml`.
-4. **Add a unit test** in `command.rs` asserting the exact command line for your
-   provider (this is the highest-value test in the project — a wrong flag
-   silently mistranslates a run).
-
-That's it — the queue, persistence, progress parsing, and UI are all
-provider-agnostic.
-
-## Architecture
-
-Cargo workspace under `backend/` (D4):
-
-| Crate | Responsibility |
+| Problem | What to check |
 |---|---|
-| `config` | Env/settings loading, secret encryption (AES-256-GCM, key = SHA-256 of `APP_SECRET`), boot validation (§6.12), SQLite pool init + migrations. |
-| `media` | `ffprobe`/`ffmpeg` subprocess wrappers (timeouts, JSON parsing), stream classification, path-traversal guard (§6.9), media cache, encoding detect/normalize (§6.5), disk-space checks (§6.10). |
-| `translate` | `build_command()` flag mapper (D1/D2), the llm-subtrans process wrapper (spawn/stream/kill-tree), progress parser (D3), and failure classification. |
-| `jobs` | Job state machine, SQLite persistence (sqlx), bounded-concurrency queue, cancellation (kills the child), retry, and graceful-shutdown drain (NFR-6). |
-| `api` | The `transflator` binary: axum REST + WebSocket, auth middleware (D7), serves the built frontend, `/healthz`. |
-
-Frontend (D6): Vite + React 18 + TypeScript + TailwindCSS v4 + Radix UI
-primitives + TanStack Query + Zustand + react-router, with a native WebSocket
-hook for live job events. Dark mode by default.
-
-### API surface
-
-REST (all under `/api`, plus an open `/api/healthz`):
-
-- `GET  /library/roots`, `GET /library/tree?path=…`, `GET /library/search?q=…`
-- `GET  /media/streams?path=…` — cached/forced `ffprobe` stream info
-- `POST /jobs` — create a job `{root, path, stream_index, target_language, provider, model}`
-- `POST /jobs/upload` — create a job from an uploaded external subtitle (§6.1)
-- `GET  /jobs`, `GET /jobs/:id` — list / inspect
-- `POST /jobs/:id/cancel`, `POST /jobs/:id/retry` (`{mode: rerun|retranslate|reparse}`)
-- `GET  /settings`, `PUT /settings` — providers, keys (write-only), concurrency, output pattern, auth token
-- `WS   /jobs/:id/events` — status, progress, log lines, terminal state
-
-Data model (SQLite, D5): `media_cache(path, size, mtime, …)`, `jobs(…)`,
-`settings(key, value, is_secret)`.
-
-## Design decisions (D1–D7)
-
-- **D1 — llm-subtrans integration (Option A).** llm-subtrans is bundled into the
-  same image at a pinned tag and invoked as a subprocess:
-  `python <LLM_SUBTRANS_HOME>/scripts/<provider>-subtrans.py [flags] <input.srt>`,
-  with `PYTHONPATH` and cwd set to the home so its `scripts.*` imports resolve.
-  (Option B, a sidecar container, was rejected for v1 to keep operations simple.)
-- **D2 — API keys never on the command line.** `build_command()` returns
-  `(script, args, env)`; for known providers the key is injected as an
-  environment variable (matching llm-subtrans's own `.env` keys) instead of `-k`,
-  so it never appears in `ps` / process listings. `custom` uses `-k` (no stable
-  env name).
-- **D3 — Progress parsing.** llm-subtrans logs lines like
-  `INFO: Translated batch 2.3: 90/240 lines (37%)`. A regex
-  (`Translated batch \S+: (\d+)/(\d+) lines( \((\d+)%\))?`) extracts
-  `processed/total` for `progress_pct`; raw lines are also forwarded to the log
-  tail and the WS stream.
-- **D4 — Backend layout.** The five-crate Cargo workspace above.
-- **D5 — Persistence.** sqlx + SQLite with runtime queries (no compile-time
-  macros); tables per the data model; migrations run at boot.
-- **D6 — Frontend.** Vite + React 18 + TS + Tailwind v4 + Radix + TanStack Query
-  + Zustand + react-router; native WebSocket; dark mode default.
-- **D7 — Auth.** Optional shared access token (NFR-7). When `AUTH_TOKEN` is set,
-  all `/api/*` and WS requests require it; when unset, open (dev).
+| Container is `unhealthy` | `docker logs transflator`; run `docker exec transflator transflator healthcheck` to see the error. Usually `/data` isn't writable. |
+| "cross-origin request refused" (403) behind a proxy | Pass `Host` or `X-Forwarded-Host` (see [Reverse proxy](#reverse-proxy)), or set `ALLOWED_ORIGINS`. |
+| Login stops working after enabling HTTPS | Set `COOKIE_SECURE=true` only when the page is really served over HTTPS. |
+| Jobs fail with a permission error | The media folder is mounted read-only or isn't writable by uid 10001. |
+| Plex/Jellyfin don't show the subtitle | Check the job log for the refresh line and set a path mapping if the server sees other paths. |
+| Saved API keys stopped working | `APP_SECRET` changed. Set the old value back or enter the keys again. |
+| Locked out | `docker exec -it transflator transflator reset-password <user>` |
 
 ## Development
 
 ```bash
 # Backend (Rust workspace)
 cd backend
-cargo build            # debug
-cargo test --workspace # 110 tests
+cargo build
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 cargo run -p transflator-api   # needs the env vars; see .env.example
 
-# Frontend (Vite)
+# Frontend
 cd frontend
-npm install
-npm run dev            # dev server (proxies /api to the backend)
+npm install            # Node 22.22+, 24 or 26
+npm run dev            # dev server, proxies /api to the backend
 npm run build          # production build -> frontend/dist
-npm test               # vitest component tests
+npm run lint           # ESLint (TypeScript + React hooks rules)
+npm run typecheck      # tsc --noEmit
+npm test               # Vitest
 ```
 
-The backend reads the same environment variables as the container (see
-`.env.example`). For a quick local run without Docker, point `MEDIA_ROOTS`,
-`DATA_DIR`, `DB_PATH`, `LLM_SUBTRANS_HOME`, `PYTHON_BIN`, `FFMPEG_BIN`, and
-`FFPROBE_BIN` at local paths.
+Some backend tests run real `ffmpeg`/`ffprobe`, so install them locally. For a
+local run without Docker, point `MEDIA_ROOTS`, `DATA_DIR`, `DB_PATH`,
+`LLM_SUBTRANS_HOME`, `PYTHON_BIN`, `FFMPEG_BIN` and `FFPROBE_BIN` at local
+paths.
 
-## Project layout
+### CI
+
+`.github/workflows/publish-container.yml` runs on every push and pull request
+to `main`:
+
+1. **Backend tests**: format, clippy and the test suite.
+2. **Frontend tests**: lint, type check and tests.
+3. **Container smoke test**: builds the image, starts it, waits for the health
+   check to report `healthy`, and checks the web page, the API and the admin
+   commands.
+4. **Publish** (pushes to `main`, version tags and manual runs only): runs
+   only when all three jobs above pass. It pushes the image to GHCR with SBOM
+   and provenance and creates signed attestations.
+
+Pull requests never publish an image.
+
+### Adding a translation provider
+
+Providers map one-to-one to llm-subtrans scripts, so a new one is a small
+change in the `translate` crate:
+
+1. Add a variant to `Provider` in `backend/crates/translate/src/provider.rs`
+   and fill in `script_name()`, `env_key()`, `requires_api_key()`,
+   `as_str()` / `label()` / `parse()`, and add it to `all()`. That list drives
+   the provider menus in the UI.
+2. Map its flags in `build_command()` in
+   `backend/crates/translate/src/command.rs`. Pass the key as an environment
+   variable, never on the command line.
+3. Optionally add `MYPROV_API_KEY` to `.env.example` and the compose file.
+4. Add a unit test in `command.rs` for the exact command line. A wrong flag
+   quietly ruins translations, so this test matters most.
+
+The queue, storage, progress parsing and UI need no changes.
+
+## Architecture
+
+Cargo workspace under `backend/`:
+
+| Crate | Responsibility |
+|---|---|
+| `config` | Settings from the environment and the database, secret encryption, startup checks, SQLite setup and migrations. |
+| `media` | `ffprobe`/`ffmpeg` wrappers with timeouts, track classification, the path guard that keeps requests inside the media folders, the media cache, encoding repair and disk-space checks. |
+| `translate` | The llm-subtrans command builder, process handling (start, stream, kill), progress parsing and error classification. |
+| `jobs` | Job states, storage, the queue, cancel and retry, live log history, Plex/Jellyfin notifications and the drain on shutdown. |
+| `api` | The `transflator` binary: REST and WebSocket API, accounts and login, origin check, serving the frontend, `/api/healthz`, and the `healthcheck` / `reset-password` / `list-users` commands. |
+
+Frontend: Vite 8, React 19, TypeScript 6, Tailwind CSS 4, Radix UI,
+TanStack Query, Zustand and React Router 8, with a WebSocket hook for live
+job events. Dark mode by default.
+
+### API
+
+All under `/api`:
+
+- `GET /healthz`: health (no login)
+- `GET /auth/status`, `POST /auth/setup`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/password`: login
+- `GET /library/roots`, `GET /library/tree?root=&path=`, `GET /library/search?q=`: browsing
+- `GET /media/streams?root=&path=`, `GET /media/thumbnail?root=&path=`, `GET /media/file?root=&path=`: track info, thumbnail, raw file
+- `GET /models?provider=`: models for a provider
+- `POST /jobs` (`{root, path, stream_index, target_language, provider, model}`), `POST /jobs/upload`: start a job
+- `GET /jobs`, `GET /jobs/{id}`, `DELETE /jobs/{id}`, `DELETE /jobs?filter=all|failed|done|interrupted`: list, inspect, delete
+- `GET /jobs/{id}/download`: the translated subtitle
+- `POST /jobs/{id}/cancel`, `POST /jobs/{id}/retry` (`{mode: rerun|retranslate|reparse}`)
+- `WS /jobs/{id}/events`: status, progress, log history and live log lines
+- `GET /settings`, `PUT /settings`: settings (keys are write-only)
+- `POST /settings/plex/connect`, `GET /settings/plex/connect/{pin_id}`, `GET /settings/plex/servers`: Plex sign-in
+- `POST /settings/plex/test`, `POST /settings/jellyfin/test`, `DELETE /settings/plex`, `DELETE /settings/jellyfin`: media servers
+- `GET /health/logs`, `GET /health/logs/{name}`: log files
+
+Everything except `/healthz` and `/auth/*` needs a login cookie or the API
+token (unless `AUTH_ENABLED=false`).
+
+Database tables: `media_cache`, `jobs`, `settings` (secrets encrypted),
+`users` and `sessions` (only a hash of each session token is stored).
+
+### Design decisions
+
+- **llm-subtrans in the same image.** It is pinned to a release and run as a
+  subprocess (`python scripts/<provider>-subtrans.py …`). A separate sidecar
+  container was left out to keep operations simple.
+- **API keys stay off the command line** for the named providers, so they
+  never show up in process lists. They are passed as environment variables.
+  Only the *Custom* provider uses `-k`.
+- **Progress from the translator's log.** Lines such as
+  `Translated batch 2.3: 90/240 lines (37%)` drive the progress bar, and every
+  line is forwarded to the job log.
+- **SQLite with plain runtime queries** and migrations at startup.
+- **Local login with session cookies**, on by default, plus an optional API
+  token for scripts.
+
+### Project layout
 
 ```
 TranSFlator/
 ├── backend/                  # Rust workspace
 │   └── crates/
-│       ├── api/              # axum binary: REST + WS, serves frontend, /healthz
-│       ├── media/            # ffprobe/ffmpeg wrappers, classification, guard, encoding
-│       ├── translate/        # llm-subtrans command mapper + process wrapper + progress
-│       ├── jobs/             # queue, state machine, persistence, drain
-│       └── config/           # settings, secrets, boot validation, DB
-├── frontend/                 # React + Vite + TS + Tailwind
-│   └── src/ (pages, components, api client, ws hook, store)
+│       ├── api/              # server binary: REST + WebSocket, login, admin commands
+│       ├── config/           # settings, secrets, startup checks, database
+│       ├── jobs/             # queue, job states, storage, media server notifications
+│       ├── media/            # ffprobe/ffmpeg, track classification, path guard, encoding
+│       └── translate/        # llm-subtrans command builder, process, progress
+├── frontend/                 # React + Vite + TypeScript + Tailwind
 ├── docker/
-│   ├── Dockerfile            # multi-stage: rust -> node -> python runtime
+│   ├── Dockerfile            # multi-stage: Rust -> Node -> Python runtime
 │   └── docker-compose.yml
+├── .github/
+│   ├── workflows/            # CI: tests, smoke test, publish with SBOM + provenance
+│   └── dependabot.yml        # weekly dependency updates
 ├── .env.example
 └── README.md
 ```
+
+## License
+
+[MIT](LICENSE)

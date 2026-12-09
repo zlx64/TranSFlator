@@ -1,5 +1,3 @@
-import { getToken } from "./auth";
-
 // Typed REST client for the TranSFlator backend.
 // Same-origin in production (backend serves the built frontend); in dev the
 // Vite proxy forwards /api to the backend (see vite.config.ts).
@@ -35,13 +33,15 @@ async function request<T>(
   ) {
     headers.set("Content-Type", "application/json");
   }
-  const token = getToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
+  // The session cookie rides along automatically (same origin).
+  const res = await fetch(url.toString(), {
+    credentials: "same-origin",
+    ...init,
+    headers,
+  });
 
-  const res = await fetch(url.toString(), { ...init, headers });
-
-  if (res.status === 401) {
-    // Surface to the auth gate; the UI prompts for a token.
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    // Session missing/expired: the auth gate re-checks and shows login.
     window.dispatchEvent(new CustomEvent("transflator:unauthorized"));
   }
 
@@ -65,9 +65,8 @@ async function request<T>(
 }
 
 export async function downloadLog(name: string): Promise<void> {
-  const token = getToken();
   const res = await fetch(`/api/health/logs/${encodeURIComponent(name)}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    credentials: "same-origin",
   });
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
@@ -97,9 +96,8 @@ export async function downloadLog(name: string): Promise<void> {
 }
 
 export async function downloadJob(id: string, filename: string): Promise<void> {
-  const token = getToken();
   const res = await fetch(`/api/jobs/${id}/download`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    credentials: "same-origin",
   });
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
@@ -144,6 +142,25 @@ export const api = {
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
   del: <T>(path: string) => request<T>(path, { method: "DELETE" }),
+
+  // ---- Login (optional; AUTH_ENABLED) ----
+  authStatus: () => request<AuthStatus>("/api/auth/status", { method: "GET" }),
+  setup: (username: string, password: string) =>
+    request<{ ok: boolean; username: string }>("/api/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; username: string }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean }>("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
 
   // ---- Jobs (Phase 4) ----
   createJob: (body: CreateJobBody) =>
@@ -207,7 +224,7 @@ export const api = {
     request<PlexServersResponse>("/api/settings/plex/servers", {
       method: "GET",
     }),
-  testPlex: (body?: { server_url?: string }) =>
+  testPlex: (body?: { server_url?: string; token?: string }) =>
     request<TestConnectionResponse>("/api/settings/plex/test", {
       method: "POST",
       body: JSON.stringify(body ?? {}),
@@ -231,6 +248,14 @@ export const api = {
   listLogs: () => request<LogsResponse>("/api/health/logs", { method: "GET" }),
   downloadLog,
 };
+
+/** `GET /api/auth/status`. */
+export interface AuthStatus {
+  auth_enabled: boolean;
+  setup_required: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
 
 /** Translation providers (mirrors the backend `Provider::all()` order). */
 export const PROVIDERS: { id: string; label: string; needsKey: boolean }[] = [
@@ -346,6 +371,9 @@ export interface SettingsResponse {
   jellyfin_server_url: string;
   jellyfin_token_set: boolean;
   jellyfin_token_masked: string | null;
+  /** `from=to` rules, one per line: how this app's paths look on the server. */
+  plex_path_map: string;
+  jellyfin_path_map: string;
 }
 
 export interface UpdateSettingsBody {
@@ -369,6 +397,8 @@ export interface UpdateSettingsBody {
   plex_token?: string;
   jellyfin_server_url?: string;
   jellyfin_token?: string;
+  plex_path_map?: string;
+  jellyfin_path_map?: string;
 }
 
 // ---- Plex PIN authentication / discovery ----
@@ -581,7 +611,8 @@ export interface UploadJobBody {
 export type JobEvent =
   | { type: "status"; status: string }
   | { type: "progress"; pct: number }
-  | { type: "log"; line: string }
+  | { type: "log"; line: string; seq?: number }
+  | { type: "history"; lines: string[]; last_seq: number }
   | { type: "done"; output_path: string }
   | { type: "failed"; message: string };
 

@@ -1,15 +1,17 @@
 import { useState, type ReactNode } from "react";
-import { NavLink } from "react-router-dom";
+import { NavLink } from "react-router";
 import {
   Captions,
   Clapperboard,
   Film,
   HeartPulse,
+  LogOut,
   Moon,
   SlidersHorizontal,
   Sun,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useAuth } from "./authContext";
 
 type Theme = "dark" | "light";
 
@@ -26,6 +28,8 @@ function getInitialTheme(): Theme {
 
 export default function Layout({ children }: { children: ReactNode }) {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
+  const auth = useAuth();
+  const username = auth?.status.username;
 
   function toggleTheme() {
     const next: Theme = theme === "dark" ? "light" : "dark";
@@ -73,6 +77,17 @@ export default function Layout({ children }: { children: ReactNode }) {
             {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
             {theme === "dark" ? "Light mode" : "Dark mode"}
           </button>
+          {auth && username && (
+            <button
+              type="button"
+              onClick={() => void auth.logout()}
+              title={`Logged in as ${username}`}
+              className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm text-muted transition-colors hover:bg-surface-2 hover:text-foreground"
+            >
+              <LogOut size={16} />
+              <span className="truncate">Log out ({username})</span>
+            </button>
+          )}
         </div>
       </aside>
       <main className="flex-1 overflow-y-auto">

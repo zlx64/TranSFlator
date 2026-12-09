@@ -34,10 +34,10 @@ pub fn normalize_to_utf8(data: &[u8]) -> NormalizedText {
         };
     }
 
-    let mut detector = EncodingDetector::new();
+    let mut detector = EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     // We already know the data is not valid UTF-8, so don't allow a UTF-8 guess.
     detector.feed(data, true);
-    let enc = detector.guess(None, false);
+    let enc = detector.guess(None, chardetng::Utf8Detection::Deny);
     let detected = Some(enc.name().to_string());
 
     let (decoded, _reenc, _had_errors) = enc.decode(data);

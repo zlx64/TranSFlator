@@ -12,7 +12,9 @@ use axum::Json;
 use serde::Deserialize;
 use transflator_config::app_config::OverwriteBehavior;
 use transflator_config::secrets::Secrets;
-use transflator_config::settings::{api_key_key, keys, SettingsStore};
+use transflator_config::settings::{
+    api_key_key, keys, validate_language, validate_output_pattern, SettingsStore,
+};
 use transflator_translate::Provider;
 
 use crate::error::ApiError;
@@ -108,6 +110,16 @@ async fn build_response(state: &AppState) -> Result<serde_json::Value, ApiError>
         .as_ref()
         .filter(|s| !s.trim().is_empty())
         .map(|s| Secrets::mask(s));
+    let plex_path_map = settings
+        .get(keys::PLEX_PATH_MAP)
+        .await
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    let jellyfin_path_map = settings
+        .get(keys::JELLYFIN_PATH_MAP)
+        .await
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
     let jellyfin_server_url = settings
         .get(keys::JELLYFIN_SERVER_URL)
         .await
@@ -143,6 +155,8 @@ async fn build_response(state: &AppState) -> Result<serde_json::Value, ApiError>
         "plex_server_url": plex_server_url,
         "plex_token_set": plex_token_set,
         "plex_token_masked": plex_token_masked,
+        "plex_path_map": plex_path_map,
+        "jellyfin_path_map": jellyfin_path_map,
         "jellyfin_server_url": jellyfin_server_url,
         "jellyfin_token_set": jellyfin_token_set,
         "jellyfin_token_masked": jellyfin_token_masked,
@@ -193,6 +207,11 @@ pub struct UpdateSettingsBody {
     pub jellyfin_server_url: Option<String>,
     #[serde(default)]
     pub jellyfin_token: Option<String>,
+    /// `from=to` rules, one per line (see `parse_path_map`). Empty clears.
+    #[serde(default)]
+    pub plex_path_map: Option<String>,
+    #[serde(default)]
+    pub jellyfin_path_map: Option<String>,
 }
 
 fn validate_custom_url(value: &str, field: &str) -> Result<String, ApiError> {
@@ -215,10 +234,80 @@ fn normalize_custom_endpoint(value: &str) -> String {
 }
 
 /// `PUT /api/settings`
+/// Upper bound for the concurrency setting (each job is an LLM subprocess).
+const MAX_CONCURRENCY: usize = 16;
+
+/// Validate every field before anything is written, so a bad field never
+/// leaves the others half-saved.
+fn validate_body(body: &UpdateSettingsBody) -> Result<(), ApiError> {
+    if let Some(keys_map) = &body.api_keys {
+        for id in keys_map.keys() {
+            if Provider::parse(id).is_none() {
+                return Err(ApiError::bad_request(format!("unknown provider: {id}")));
+            }
+        }
+    }
+    if let Some(v) = body
+        .default_provider
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        if Provider::parse(v).is_none() {
+            return Err(ApiError::bad_request(format!("unknown provider: {v}")));
+        }
+    }
+    if let Some(v) = body
+        .default_target_language
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        validate_language(v).map_err(ApiError::bad_request)?;
+    }
+    if let Some(v) = body
+        .output_pattern
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        validate_output_pattern(v).map_err(ApiError::bad_request)?;
+    }
+    if let Some(v) = &body.overwrite_behavior {
+        OverwriteBehavior::parse(v)
+            .ok_or_else(|| ApiError::bad_request(format!("invalid overwrite_behavior: {v}")))?;
+    }
+    if let Some(c) = body.concurrency {
+        if !(1..=MAX_CONCURRENCY).contains(&c) {
+            return Err(ApiError::bad_request(format!(
+                "concurrency must be between 1 and {MAX_CONCURRENCY}"
+            )));
+        }
+    }
+    for (value, field) in [
+        (&body.custom_server_url, "custom_server_url"),
+        (&body.custom_models_url, "custom_models_url"),
+        (&body.plex_server_url, "plex_server_url"),
+        (&body.jellyfin_server_url, "jellyfin_server_url"),
+    ] {
+        if let Some(v) = value.as_deref().filter(|v| !v.trim().is_empty()) {
+            validate_custom_url(v, field)?;
+        }
+    }
+    for (value, field) in [
+        (&body.plex_path_map, "plex_path_map"),
+        (&body.jellyfin_path_map, "jellyfin_path_map"),
+    ] {
+        if let Some(v) = value {
+            transflator_config::settings::parse_path_map(v)
+                .map_err(|e| ApiError::bad_request(format!("{field}: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn put(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UpdateSettingsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_body(&body)?;
     let settings = SettingsStore::new(&state.pool, state.secrets.as_ref());
 
     if let Some(keys_map) = &body.api_keys {
@@ -273,7 +362,7 @@ pub async fn put(
                 .map_err(ApiError::db)?;
         } else {
             settings
-                .set(keys::DEFAULT_TARGET_LANGUAGE, v)
+                .set(keys::DEFAULT_TARGET_LANGUAGE, v.trim())
                 .await
                 .map_err(ApiError::db)?;
         }
@@ -286,7 +375,7 @@ pub async fn put(
                 .map_err(ApiError::db)?;
         } else {
             settings
-                .set(keys::OUTPUT_PATTERN, v)
+                .set(keys::OUTPUT_PATTERN, v.trim())
                 .await
                 .map_err(ApiError::db)?;
         }
@@ -300,9 +389,6 @@ pub async fn put(
             .map_err(ApiError::db)?;
     }
     if let Some(c) = body.concurrency {
-        if c < 1 {
-            return Err(ApiError::bad_request("concurrency must be >= 1"));
-        }
         settings
             .set(keys::CONCURRENCY, &c.to_string())
             .await
@@ -424,6 +510,26 @@ pub async fn put(
                 .set(keys::JELLYFIN_SERVER_URL, &url)
                 .await
                 .map_err(ApiError::db)?;
+        }
+    }
+    for (value, key) in [
+        (&body.plex_path_map, keys::PLEX_PATH_MAP),
+        (&body.jellyfin_path_map, keys::JELLYFIN_PATH_MAP),
+    ] {
+        if let Some(v) = value {
+            // Store normalized: one rule per line.
+            let rules =
+                transflator_config::settings::parse_path_map(v).map_err(ApiError::bad_request)?;
+            if rules.is_empty() {
+                settings.delete(key).await.map_err(ApiError::db)?;
+            } else {
+                let text = rules
+                    .iter()
+                    .map(|r| format!("{}={}", r.from, r.to))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                settings.set(key, &text).await.map_err(ApiError::db)?;
+            }
         }
     }
     if let Some(v) = &body.jellyfin_token {

@@ -1,5 +1,6 @@
 //! Route modules for the TranSFlator API.
 
+pub mod auth;
 pub mod health;
 pub mod jobs;
 pub mod library;

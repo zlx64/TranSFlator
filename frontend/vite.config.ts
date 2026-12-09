@@ -1,5 +1,4 @@
-/// <reference types="vitest" />
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
@@ -18,7 +17,9 @@ export default defineConfig({
       // In dev, forward API + WS to the local backend.
       "/api": {
         target: "http://localhost:8080",
-        changeOrigin: true,
+        // Keep the browser's Host header: the backend rejects requests whose
+        // Origin does not match the Host they were sent to.
+        changeOrigin: false,
         ws: true,
       },
     },

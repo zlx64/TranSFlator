@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use transflator_config::settings::{keys, SettingsStore};
 
-const PLEX_TV_BASE: &str = "https://plex.tv";
+pub(crate) const PLEX_TV_BASE: &str = "https://plex.tv";
 const PRODUCT: &str = "TranSFlator";
 const PLATFORM: &str = "Web";
 const PLATFORM_VERSION: &str = "1";
@@ -182,7 +182,7 @@ pub async fn list_servers(
     list_servers_base(http, settings, PLEX_TV_BASE).await
 }
 
-async fn list_servers_base(
+pub(crate) async fn list_servers_base(
     http: &reqwest::Client,
     settings: &SettingsStore<'_>,
     base: &str,

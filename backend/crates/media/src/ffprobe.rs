@@ -67,6 +67,8 @@ impl Ffprobe {
     /// Probe a media file and return parsed stream information.
     pub async fn probe(&self, path: &Path) -> Result<MediaInfo, MediaError> {
         let mut cmd = Command::new(&self.bin);
+        // A timed-out (dropped) run must not leave the process behind.
+        cmd.kill_on_drop(true);
         cmd.args([
             "-v",
             "error",

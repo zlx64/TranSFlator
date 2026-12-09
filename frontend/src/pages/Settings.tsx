@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -17,6 +17,7 @@ import {
   type UpdateSettingsBody,
 } from "@/lib/api";
 import { LangField } from "./Media";
+import { useAuth } from "@/components/authContext";
 
 type Overwrite = "overwrite" | "suffix" | "skip";
 
@@ -67,6 +68,8 @@ export default function Settings() {
     field: TestConnectionField;
   } | null>(null);
   const [jellyfinRemoving, setJellyfinRemoving] = useState(false);
+  const [plexPathMap, setPlexPathMap] = useState("");
+  const [jellyfinPathMap, setJellyfinPathMap] = useState("");
   const [customModels, setCustomModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -77,8 +80,9 @@ export default function Settings() {
 
   // Populate the non-secret fields from the loaded settings. Secret fields
   // (API keys, token) stay blank — they are write-only and masked on read.
-  useEffect(() => {
-    if (!data) return;
+  const [formFrom, setFormFrom] = useState<typeof data>(undefined);
+  if (data && data !== formFrom) {
+    setFormFrom(data);
     setTargetLang(data.default_target_language);
     setOutputPattern(data.output_pattern);
     setOverwrite(data.overwrite_behavior);
@@ -90,9 +94,11 @@ export default function Settings() {
     setCustomChat(data.custom_chat);
     setPlexServer(data.plex_server_url);
     setJellyfinServer(data.jellyfin_server_url);
+    setPlexPathMap(data.plex_path_map ?? "");
+    setJellyfinPathMap(data.jellyfin_path_map ?? "");
     setCustomModels([]);
     setModelsError(null);
-  }, [data]);
+  }
 
   async function refreshPlexServers() {
     setPlexServersLoading(true);
@@ -255,6 +261,8 @@ export default function Settings() {
         custom_chat: customChat,
         plex_server_url: plexServer.trim(),
         jellyfin_server_url: jellyfinServer.trim(),
+        plex_path_map: plexPathMap,
+        jellyfin_path_map: jellyfinPathMap,
       };
       if (jellyfinToken.trim() !== "") body.jellyfin_token = jellyfinToken;
       else if (clearJellyfin) body.jellyfin_token = "";
@@ -600,7 +608,7 @@ export default function Settings() {
             <h2 className="text-sm font-semibold">Access control</h2>
           </div>
           <label className="flex flex-col gap-1 text-sm">
-            <span className="text-muted">Shared access token</span>
+            <span className="text-muted">API token (for scripts)</span>
             <div className="flex items-center gap-2">
               <input
                 type="password"
@@ -612,7 +620,7 @@ export default function Settings() {
                 placeholder={
                   data.auth_token_set
                     ? data.auth_token_masked ?? "•••• (set)"
-                    : "not set (open access)"
+                    : "not set"
                 }
                 autoComplete="new-password"
                 className={inputCls + " w-full"}
@@ -635,10 +643,12 @@ export default function Settings() {
               )}
             </div>
             <span className="text-xs text-muted">
-              When set, the API requires this token (Authorization: Bearer).
-              Leave blank for open access.
+              Lets scripts call the API with an
+              &quot;Authorization: Bearer &lt;token&gt;&quot; header instead of
+              logging in. Leave blank to allow browser logins only.
             </span>
           </label>
+          <ChangePassword />
         </section>
 
         {/* Media server notifications */}
@@ -649,8 +659,11 @@ export default function Settings() {
           </div>
           <p className="mb-4 text-xs text-muted">
             When a translation job finishes, TranSFlator asks the configured
-            server to refresh the matching movie or episode so the new subtitle
-            appears without a manual library scan.
+            server to rescan just the video's folder, so the new subtitle
+            appears without a full library scan. If the server sees your media
+            under a different path than this app (for example{" "}
+            <code>/media</code> here and <code>/data/tv</code> in Plex), add a
+            path mapping.
           </p>
 
           <div className="mb-4">
@@ -726,6 +739,12 @@ export default function Settings() {
             {plexServersError && (
               <p className="mt-2 text-xs text-warning">{plexServersError}</p>
             )}
+            <PathMapField
+              label="Plex path mapping"
+              value={plexPathMap}
+              onChange={setPlexPathMap}
+              example="/media=/data/tv"
+            />
             {plexServers.length > 0 && (
               <label className="mt-3 flex flex-col gap-1 text-sm">
                 <span className="text-muted">Discovered Plex server</span>
@@ -842,6 +861,12 @@ export default function Settings() {
               )}
             </label>
           </div>
+          <PathMapField
+            label="Jellyfin path mapping"
+            value={jellyfinPathMap}
+            onChange={setJellyfinPathMap}
+            example="/media=/mnt/media"
+          />
         </section>
 
         {/* Save */}
@@ -863,5 +888,127 @@ export default function Settings() {
         {submitError && <p className="text-xs text-danger">{submitError}</p>}
       </div>
     </div>
+  );
+}
+
+function ChangePassword() {
+  const auth = useAuth();
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  // Only a logged-in browser session has a password to change.
+  if (!auth?.status.auth_enabled || !auth.status.username) return null;
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setMessage(null);
+    if (next !== confirm) {
+      setMessage({ kind: "error", text: "New passwords do not match." });
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.changePassword(current, next);
+      setCurrent("");
+      setNext("");
+      setConfirm("");
+      setMessage({ kind: "ok", text: "Password changed. Other sessions were logged out." });
+    } catch (err) {
+      setMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Could not change the password.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="mt-5 border-t border-border pt-4" aria-label="Change password">
+      <span className="mb-2 block text-sm text-muted">
+        Change password for {auth.status.username}
+      </span>
+      <div className="grid gap-2 sm:grid-cols-3">
+        <input
+          type="password"
+          required
+          placeholder="Current password"
+          autoComplete="current-password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+          className={inputCls}
+        />
+        <input
+          type="password"
+          required
+          minLength={8}
+          placeholder="New password"
+          autoComplete="new-password"
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+          className={inputCls}
+        />
+        <input
+          type="password"
+          required
+          minLength={8}
+          placeholder="Confirm new password"
+          autoComplete="new-password"
+          value={confirm}
+          onChange={(e) => setConfirm(e.target.value)}
+          className={inputCls}
+        />
+      </div>
+      <div className="mt-2 flex items-center gap-3">
+        <button
+          type="submit"
+          disabled={busy}
+          className="rounded-lg border border-border px-3 py-2 text-sm hover:border-accent disabled:opacity-60"
+        >
+          {busy ? "Changing…" : "Change password"}
+        </button>
+        {message && (
+          <span
+            role={message.kind === "error" ? "alert" : "status"}
+            className={"text-xs " + (message.kind === "ok" ? "text-success" : "text-danger")}
+          >
+            {message.text}
+          </span>
+        )}
+      </div>
+    </form>
+  );
+}
+
+function PathMapField({
+  label,
+  value,
+  onChange,
+  example,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  example: string;
+}) {
+  return (
+    <label className="mt-3 flex flex-col gap-1 text-sm">
+      <span className="text-muted">{label}</span>
+      <textarea
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        rows={2}
+        spellCheck={false}
+        placeholder={example}
+        className={inputCls + " font-mono text-xs"}
+      />
+      <span className="text-xs text-muted">
+        One rule per line: path in this app=path on the server. Leave empty if
+        both see the same paths.
+      </span>
+    </label>
   );
 }

@@ -6,7 +6,6 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 /// Errors from encrypt/decrypt operations.
@@ -45,11 +44,11 @@ impl Secrets {
     pub fn encrypt(&self, plaintext: &str) -> Result<String, SecretError> {
         let cipher = self.cipher()?;
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        rand::fill(&mut nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
 
         let ciphertext = cipher
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|e| SecretError::Crypto(e.to_string()))?;
 
         let mut buf = Vec::with_capacity(12 + ciphertext.len());
@@ -65,10 +64,10 @@ impl Secrets {
             return Err(SecretError::TooShort);
         }
         let (nonce_bytes, ciphertext) = buf.split_at(12);
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce = Nonce::try_from(nonce_bytes).map_err(|_| SecretError::TooShort)?;
         let cipher = self.cipher()?;
         let plaintext = cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(&nonce, ciphertext)
             .map_err(|e| SecretError::Crypto(e.to_string()))?;
         String::from_utf8(plaintext).map_err(|_| SecretError::NotUtf8)
     }

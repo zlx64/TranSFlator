@@ -1,12 +1,14 @@
 //! The job manager: bounded-concurrency queue, cancellation, retry, and event
 //! fan-out (FR-14/16/17, §10).
 
-use crate::events::{JobEvent, JobEventEnvelope};
+use crate::events::{EventSink, JobEvent, JobEventEnvelope};
 use crate::model::{Job, JobStatus, NewJob};
 use crate::runner::{JobRunner, RunError};
 use crate::store::JobStore;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
@@ -80,7 +82,7 @@ pub struct JobManager {
     tx: mpsc::Sender<(u32, String)>,
     /// Taken by [`JobManager::start`] (the receiver is not `Clone`).
     rx: std::sync::Mutex<Option<mpsc::Receiver<(u32, String)>>>,
-    events_tx: broadcast::Sender<JobEventEnvelope>,
+    events_tx: EventSink,
     cancels: Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
     sem: Arc<Semaphore>,
     /// Wakes the queue worker when a running job frees a permit so the next
@@ -91,6 +93,10 @@ pub struct JobManager {
     /// Set on graceful shutdown (NFR-6) to stop the queue worker from
     /// dispatching new work while in-flight jobs drain.
     shutdown: CancellationToken,
+    /// Jobs whose `run_one` has not returned yet (what `drain` waits for).
+    in_flight: AtomicUsize,
+    /// Data directory holding `uploads/`, `extracted/` and `thumbnails/`.
+    data_dir: PathBuf,
 }
 
 impl JobManager {
@@ -102,8 +108,9 @@ impl JobManager {
         runner: Arc<dyn JobRunner>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(1024);
-        let (events_tx, _) = broadcast::channel(1024);
+        let events_tx = EventSink::new(4096);
         let concurrency = config.concurrency;
+        let data_dir = config.data_dir.clone();
         Arc::new(Self {
             store: JobStore::new(pool.clone()),
             pool,
@@ -117,6 +124,8 @@ impl JobManager {
             dispatch_notify: Arc::new(Notify::new()),
             runner,
             shutdown: CancellationToken::new(),
+            in_flight: AtomicUsize::new(0),
+            data_dir,
         })
     }
 
@@ -188,6 +197,12 @@ impl JobManager {
         self.events_tx.subscribe()
     }
 
+    /// A job's recent log lines and the number of the last one (see
+    /// [`EventSink::history`]).
+    pub fn log_history(&self, job_id: &str) -> Option<(Vec<String>, u64)> {
+        self.events_tx.history(job_id)
+    }
+
     /// Graceful shutdown (NFR-6): stop dispatching new queue work and wait for
     /// in-flight jobs to finish, up to `timeout`. Returns the number of jobs
     /// still running when the window elapsed (the caller marks them interrupted
@@ -197,7 +212,7 @@ impl JobManager {
         self.shutdown.cancel();
         let deadline = Instant::now() + timeout;
         loop {
-            let running = self.cancels.lock().await.len();
+            let running = self.in_flight.load(AtomicOrdering::SeqCst);
             if running == 0 {
                 return 0;
             }
@@ -286,17 +301,32 @@ impl JobManager {
 
     /// Cancel a queued or running job (FR-17).
     pub async fn cancel_job(&self, id: &str) -> ManagerResult<()> {
-        let job = self.store.get(id).await?;
-        match job.status {
-            JobStatus::Queued => {
-                self.store.set_status(id, JobStatus::Canceled).await?;
-                let _ = self.events_tx.send(JobEventEnvelope::new(
-                    id,
-                    JobEvent::Failed {
-                        message: "canceled".into(),
-                    },
-                ));
+        let mut job = self.store.get(id).await?;
+        if job.status == JobStatus::Queued {
+            // Compare-and-set: if the worker started the job in the meantime
+            // this fails and we fall through to killing the running process.
+            match self
+                .store
+                .set_status_from(id, JobStatus::Queued, JobStatus::Canceled)
+                .await
+            {
+                Ok(()) => {
+                    let _ = self.events_tx.send(JobEventEnvelope::new(
+                        id,
+                        JobEvent::Failed {
+                            message: "canceled".into(),
+                        },
+                    ));
+                    tracing::info!(job = %id, status = %job.status, "cancel requested");
+                    return Ok(());
+                }
+                Err(crate::store::StoreError::Transition(_)) => {
+                    job = self.store.get(id).await?;
+                }
+                Err(e) => return Err(e.into()),
             }
+        }
+        match job.status {
             JobStatus::Running => {
                 let token = {
                     let cancels = self.cancels.lock().await;
@@ -331,7 +361,13 @@ impl JobManager {
         // Machine check first (terminal → queued), then persist mode + reset.
         crate::machine::transition(job.status, JobStatus::Queued)
             .map_err(|e| ManagerError::Invalid(e.to_string()))?;
-        self.store.prepare_retry(id, mode.as_str()).await?;
+        self.store
+            .prepare_retry(id, mode.as_str())
+            .await
+            .map_err(|e| match e {
+                crate::store::StoreError::Transition(t) => ManagerError::Invalid(t.to_string()),
+                other => other.into(),
+            })?;
         let job = self.store.get(id).await?;
         self.submit(id, 0).await?;
         tracing::info!(job = %id, mode = %mode.as_str(), "job retry requested");
@@ -355,6 +391,8 @@ impl JobManager {
             self.request_cancel(id).await;
         }
         self.store.delete(id).await?;
+        self.events_tx.forget(id);
+        self.remove_job_files(&job).await;
         tracing::info!(
             job = %id,
             status = %job.status,
@@ -390,6 +428,10 @@ impl JobManager {
                     .await?
             }
         };
+        for job in &jobs {
+            self.events_tx.forget(&job.id);
+            self.remove_job_files(job).await;
+        }
         tracing::info!(filter = ?filter, deleted, "jobs deleted");
         Ok(deleted as usize)
     }
@@ -401,6 +443,12 @@ impl JobManager {
     }
 
     async fn run_one(&self, id: String) {
+        self.in_flight.fetch_add(1, AtomicOrdering::SeqCst);
+        self.run_one_inner(id).await;
+        self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+
+    async fn run_one_inner(&self, id: String) {
         let job = match self.store.get(&id).await {
             Ok(j) => j,
             Err(e) => {
@@ -426,7 +474,11 @@ impl JobManager {
             cancels.insert(id.clone(), Arc::clone(&cancel));
         }
 
-        if let Err(e) = self.store.set_status(&id, JobStatus::Running).await {
+        if let Err(e) = self
+            .store
+            .set_status_from(&id, JobStatus::Queued, JobStatus::Running)
+            .await
+        {
             self.cancels.lock().await.remove(&id);
             tracing::warn!(job = %id, error = %e, "failed to mark job running");
             return;
@@ -445,7 +497,13 @@ impl JobManager {
             "job started"
         );
 
+        // A retry starts a fresh log; tell open log views to clear.
+        self.events_tx.restart_log(&id);
         let result = self.runner.run(&job, &cancel, &self.events_tx).await;
+        // Release the token before the terminal write: once the status is
+        // terminal a retry may re-submit this id, and its run must not find a
+        // stale entry here (it would silently skip the job).
+        self.cancels.lock().await.remove(&id);
         match result {
             Ok(output) => {
                 let _ = self.store.set_progress(&id, 100, Some(&output)).await;
@@ -491,8 +549,133 @@ impl JobManager {
                 tracing::warn!(job = %id, error = %msg, "job failed");
             }
         }
-        self.cancels.lock().await.remove(&id);
     }
+
+    /// Remove the data-dir files that belong to a job (uploaded subtitle,
+    /// extracted subtitle, llm-subtrans project files). Never touches the
+    /// media roots.
+    async fn remove_job_files(&self, job: &Job) {
+        let uploads = self.data_dir.join("uploads");
+        if let Some(up) = &job.external_subtitle_path {
+            if is_inside(up, &uploads) {
+                let _ = tokio::fs::remove_file(up).await;
+                remove_with_prefix(&uploads, &file_stem(up)).await;
+            }
+        }
+        remove_with_prefix(&self.data_dir.join("extracted"), &job.id).await;
+    }
+
+    /// Boot-time cleanup: delete upload/extraction files whose job no longer
+    /// exists, and thumbnails not used for `THUMBNAIL_MAX_AGE`.
+    pub async fn sweep_orphan_files(&self) {
+        let jobs = match self.store.ids_and_uploads().await {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!(error = %e, "orphan sweep skipped");
+                return;
+            }
+        };
+        let ids: std::collections::HashSet<String> =
+            jobs.iter().map(|(id, _)| id.clone()).collect();
+        let upload_stems: std::collections::HashSet<String> = jobs
+            .iter()
+            .filter_map(|(_, p)| p.as_ref().map(|p| file_stem(Path::new(p))))
+            .collect();
+        let mut removed = 0usize;
+        for (dir, keep) in [
+            (self.data_dir.join("extracted"), &ids),
+            (self.data_dir.join("uploads"), &upload_stems),
+        ] {
+            let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                // Files are named `<uuid>.<ext>` or `<uuid>.<more>`.
+                let key: String = name.chars().take(36).collect();
+                if key.len() == 36
+                    && !keep.contains(&key)
+                    && tokio::fs::remove_file(entry.path()).await.is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        removed += sweep_old_files(&self.data_dir.join("thumbnails"), THUMBNAIL_MAX_AGE).await;
+        if removed > 0 {
+            tracing::info!(removed, "removed orphaned data files");
+        }
+    }
+}
+
+/// Thumbnails older than this are deleted at boot (they are re-rendered on
+/// demand).
+const THUMBNAIL_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+fn file_stem(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().chars().take(36).collect())
+        .unwrap_or_default()
+}
+
+fn is_inside(p: &Path, dir: &Path) -> bool {
+    match (std::fs::canonicalize(p), std::fs::canonicalize(dir)) {
+        (Ok(p), Ok(d)) => p.starts_with(d),
+        _ => false,
+    }
+}
+
+/// Remove files in `dir` whose name starts with `prefix` (non-recursive).
+async fn remove_with_prefix(dir: &Path, prefix: &str) {
+    if prefix.is_empty() {
+        return;
+    }
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entry.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+/// Recursively delete files under `dir` last modified longer ago than `age`.
+async fn sweep_old_files(dir: &Path, age: Duration) -> usize {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut n = 0;
+        let now = std::time::SystemTime::now();
+        for entry in walk(&dir) {
+            let old = std::fs::metadata(&entry)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|d| d > age);
+            if old && std::fs::remove_file(&entry).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    })
+    .await
+    .unwrap_or(0)
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => out.extend(walk(&p)),
+            Ok(t) if t.is_file() => out.push(p),
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -535,6 +718,9 @@ mod tests {
             ffmpeg_timeout_secs: 30,
             web_root: dir.path().to_path_buf(),
             log_level: "info".into(),
+            auth_enabled: true,
+            cookie_secure: false,
+            allowed_origins: Vec::new(),
         };
         let secrets = Secrets::from_app_secret("test-secret");
         let settings = SettingsStore::new(&pool, &secrets);
@@ -692,7 +878,7 @@ mod tests {
                 &'a self,
                 job: &'a Job,
                 cancel: &'a CancellationToken,
-                events: &'a broadcast::Sender<JobEventEnvelope>,
+                events: &'a EventSink,
             ) -> BoxFuture<'a, Result<String, RunError>> {
                 let gauge = Arc::clone(&self.gauge);
                 let delay = self.delay;
@@ -702,6 +888,7 @@ mod tests {
                     let _ = events.send(JobEventEnvelope::new(
                         job.id.clone(),
                         JobEvent::Log {
+                            seq: 0,
                             line: "gauge".into(),
                         },
                     ));
@@ -762,7 +949,7 @@ mod tests {
             &'a self,
             job: &'a Job,
             cancel: &'a CancellationToken,
-            _events: &'a broadcast::Sender<JobEventEnvelope>,
+            _events: &'a EventSink,
         ) -> BoxFuture<'a, Result<String, RunError>> {
             let rec = Arc::clone(&self.rec);
             let delay = self.delay;
@@ -989,12 +1176,13 @@ mod tests {
             &'a self,
             job: &'a Job,
             cancel: &'a CancellationToken,
-            events: &'a broadcast::Sender<JobEventEnvelope>,
+            events: &'a EventSink,
         ) -> BoxFuture<'a, Result<String, RunError>> {
             Box::pin(async move {
                 let _ = events.send(JobEventEnvelope::new(
                     job.id.clone(),
                     JobEvent::Log {
+                        seq: 0,
                         line: "sleep: started".into(),
                     },
                 ));
@@ -1106,6 +1294,146 @@ mod tests {
             .await;
             assert_eq!(canceled.status, JobStatus::Canceled);
         }
+    }
+
+    // Regression (cancel vs. start race): cancelling right after creation,
+    // while the worker may be flipping the job to running, must always end
+    // with the run actually stopped, never "canceled" with a live runner.
+    #[tokio::test]
+    async fn cancel_right_after_create_never_leaves_a_ghost_run() {
+        for i in 0..40 {
+            let env = env(
+                1,
+                Arc::new(FakeRunner {
+                    delay: Duration::from_millis(1),
+                    fail: false,
+                    hang: true,
+                }),
+            )
+            .await;
+            let job = env
+                .manager
+                .create_job(&new_job(&format!("C:\\media\\R{i}.mkv")))
+                .await
+                .unwrap();
+            // Either the queued cancel or the running cancel must succeed.
+            env.manager.cancel_job(&job.id).await.unwrap_or_else(|e| {
+                // Lost the race to `run_one` before its token existed: retry.
+                let _ = e;
+            });
+            let _ = env.manager.cancel_job(&job.id).await;
+            wait_status(
+                &env.store,
+                &job.id,
+                JobStatus::Canceled,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(
+                env.manager.drain(Duration::from_secs(2)).await,
+                0,
+                "iteration {i}: a canceled job is still running"
+            );
+        }
+    }
+
+    // Regression (retry in the finish window): retrying the instant a job
+    // finishes must re-run it, not leave it stuck in `queued`.
+    #[tokio::test]
+    async fn immediate_retry_after_done_always_runs() {
+        let env = env(1, Arc::new(FakeRunner::new())).await;
+        let job = env
+            .manager
+            .create_job(&new_job("C:\\media\\E01.mkv"))
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            wait_status(&env.store, &job.id, JobStatus::Done, Duration::from_secs(5)).await;
+            env.manager
+                .retry_job(&job.id, crate::model::RetryMode::Rerun)
+                .await
+                .unwrap();
+        }
+        wait_status(&env.store, &job.id, JobStatus::Done, Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn retry_of_a_running_job_is_refused_by_the_store() {
+        let env = env(
+            1,
+            Arc::new(FakeRunner {
+                delay: Duration::from_millis(1),
+                fail: false,
+                hang: true,
+            }),
+        )
+        .await;
+        let job = env
+            .manager
+            .create_job(&new_job("C:\\media\\E01.mkv"))
+            .await
+            .unwrap();
+        wait_status(
+            &env.store,
+            &job.id,
+            JobStatus::Running,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(env.store.prepare_retry(&job.id, "rerun").await.is_err());
+        assert_eq!(
+            env.store.get(&job.id).await.unwrap().status,
+            JobStatus::Running
+        );
+        let _ = env.manager.cancel_job(&job.id).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_a_job_removes_its_data_files_only() {
+        let env = env(1, Arc::new(FakeRunner::new())).await;
+        let data = env.dir.path();
+        std::fs::create_dir_all(data.join("uploads")).unwrap();
+        std::fs::create_dir_all(data.join("extracted")).unwrap();
+        let upload = data
+            .join("uploads")
+            .join("11111111-2222-3333-4444-555555555555.srt");
+        std::fs::write(&upload, "1\n").unwrap();
+        let mut nj = new_job("C:\\media\\E01.mkv");
+        nj.external_subtitle_path = Some(upload.clone());
+        let job = env.manager.create_job(&nj).await.unwrap();
+        wait_status(&env.store, &job.id, JobStatus::Done, Duration::from_secs(5)).await;
+        let extracted = data.join("extracted").join(format!("{}.srt", job.id));
+        let project = data.join("extracted").join(format!("{}.subtrans", job.id));
+        let unrelated = data.join("extracted").join("other.srt");
+        for f in [&extracted, &project, &unrelated] {
+            std::fs::write(f, "x").unwrap();
+        }
+        env.manager.delete_job(&job.id).await.unwrap();
+        assert!(!upload.exists());
+        assert!(!extracted.exists());
+        assert!(!project.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_keeps_files_of_existing_jobs() {
+        let env = env(1, Arc::new(FakeRunner::new())).await;
+        let data = env.dir.path();
+        std::fs::create_dir_all(data.join("extracted")).unwrap();
+        let job = env
+            .manager
+            .create_job(&new_job("C:\\media\\E01.mkv"))
+            .await
+            .unwrap();
+        let keep = data.join("extracted").join(format!("{}.srt", job.id));
+        let orphan = data
+            .join("extracted")
+            .join("99999999-8888-7777-6666-555555555555.srt");
+        std::fs::write(&keep, "x").unwrap();
+        std::fs::write(&orphan, "x").unwrap();
+        env.manager.sweep_orphan_files().await;
+        assert!(keep.exists());
+        assert!(!orphan.exists());
     }
 
     #[tokio::test]

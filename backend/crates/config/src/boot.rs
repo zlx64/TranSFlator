@@ -44,6 +44,11 @@ pub fn validate(config: &AppConfig) -> Result<BootReport, Vec<String>> {
         ));
     }
 
+    // 1b. Output pattern must name a plain file next to the video.
+    if let Err(e) = crate::settings::validate_output_pattern(&config.output_pattern) {
+        problems.push(format!("invalid OUTPUT_PATTERN: {e}"));
+    }
+
     // 2. DB path writable.
     if let Err(e) = crate::db::check_writable(&config.db_path) {
         problems.push(format!(
@@ -132,19 +137,17 @@ pub fn find_program(bin: &str) -> Option<PathBuf> {
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        p.is_file()
+            && std::fs::metadata(p)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
-        true
+        p.is_file()
     }
 }
 
@@ -185,6 +188,9 @@ mod tests {
             ffmpeg_timeout_secs: 300,
             web_root: PathBuf::from("frontend/dist"),
             log_level: "info".into(),
+            auth_enabled: true,
+            cookie_secure: false,
+            allowed_origins: Vec::new(),
         }
     }
 
