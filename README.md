@@ -1,6 +1,9 @@
 # TranSFlator
 
-[![CI and container](https://github.com/zlx64/TranSFlator/actions/workflows/publish-container.yml/badge.svg)](https://github.com/zlx64/TranSFlator/actions/workflows/publish-container.yml)
+[![CI and container](https://github.com/zlx64/TranSFlator/actions/workflows/publish-container.yml/badge.svg?branch=main)](https://github.com/zlx64/TranSFlator/actions/workflows/publish-container.yml)
+[![Rust](https://img.shields.io/badge/Rust-1.100-000000?logo=rust)](https://www.rust-lang.org)
+[![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev)
+[![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A self-hosted web app that translates the subtitles inside your videos.

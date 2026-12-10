@@ -66,7 +66,21 @@ jobs:
 
       - name: Tests
         working-directory: backend
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+
+      # Turn failing tests into annotations, which show on the run page and in
+      # the API without opening the full log.
+      - name: Report failing tests
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/cargo-test.log"
+          [ -f "$log" ] || exit 0
+          grep -E '^test .* FAILED$' "$log" | sed -E 's/^test (.*) \.\.\. FAILED$/::error title=Test failed::\1/' || true
+          grep -E -A2 "^thread '.*' .*panicked at" "$log" | head -60 | while IFS= read -r line; do
+            [ -n "$line" ] && [ "$line" != "--" ] && echo "::error title=Panic::$line"
+          done || true
 
   frontend:
     name: Frontend tests

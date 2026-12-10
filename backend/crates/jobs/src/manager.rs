@@ -696,6 +696,15 @@ mod tests {
     }
 
     async fn env(concurrency: usize, runner: Arc<dyn JobRunner>) -> TestEnv {
+        let env = env_not_started(concurrency, runner).await;
+        env.manager.start();
+        env
+    }
+
+    /// A manager whose queue worker is not running, for tests that write job
+    /// rows straight into the store. With a started worker, its boot-time scan
+    /// of queued rows can pick those rows up and race the test.
+    async fn env_not_started(concurrency: usize, runner: Arc<dyn JobRunner>) -> TestEnv {
         let dir = tempfile::tempdir().unwrap();
         let pool = db::init_pool(&dir.path().join("t.db")).await.unwrap();
         let config = AppConfig {
@@ -731,7 +740,6 @@ mod tests {
         let guard = PathGuard::new(&config.media_roots).unwrap();
         let manager = JobManager::new(config, pool, secrets, guard, runner);
         let store = JobStore::new(manager.pool.clone());
-        manager.start();
         TestEnv {
             manager,
             store,
@@ -1570,7 +1578,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_jobs_failed_only_removes_failed_rows() {
-        let env = env(2, Arc::new(FakeRunner::new())).await;
+        let env = env_not_started(2, Arc::new(FakeRunner::new())).await;
         let done = env
             .store
             .create(&new_job("C:\\media\\done.mkv"))
